@@ -1,0 +1,42 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/out/build/windows-x64"
+    },
+    {
+      "name": "windows-x64-full",
+      "inherits": "windows-x64",
+      "binaryDir": "${sourceDir}/out/build/windows-x64-full",
+      "toolchainFile": "${sourceDir}/out/tooling/vcpkg/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "SCREENSHOT_FULL": "ON",
+        "SCREENSHOT_TESSDATA": "${sourceDir}/out/tooling/tessdata",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
+        "VCPKG_OVERLAY_PORTS": "${sourceDir}/cmake/vcpkg-ports",
+        "VCPKG_MANIFEST_FEATURES": "recognition;animations",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/out/tooling/vcpkg_installed"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-x64-debug",
+      "configurePreset": "windows-x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-x64-full-release",
+      "configurePreset": "windows-x64-full",
+      "configuration": "Release"
+    }
+  ]
+}
