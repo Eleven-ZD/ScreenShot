@@ -14,6 +14,7 @@ namespace {
 
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
+using winrt::Windows::Data::Json::JsonValueType;
 
 std::filesystem::path KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR value{};
@@ -22,14 +23,45 @@ std::filesystem::path KnownFolder(REFKNOWNFOLDERID id) {
     return SUCCEEDED(result) ? std::filesystem::path(value) : std::filesystem::path{};
 }
 
+/// Read an optional field with type checking so one invalid value stays local.
+winrt::Windows::Data::Json::IJsonValue Field(const JsonObject& json, const wchar_t* name, JsonValueType type) {
+    if (!json.HasKey(name)) return nullptr;
+    auto value = json.Lookup(name);
+    return value.ValueType() == type ? value : nullptr;
+}
+
+template <class Choice>
+Choice ReadChoice(const JsonObject& json, const wchar_t* name, Choice fallback, Choice last) {
+    const auto value = Field(json, name, JsonValueType::Number);
+    if (!value) return fallback;
+    const double number = value.GetNumber();
+    return number >= 0 && number <= static_cast<int>(last) && std::floor(number) == number
+        ? static_cast<Choice>(static_cast<int>(number)) : fallback;
+}
+
+bool ReadFlag(const JsonObject& json, const wchar_t* name, bool fallback) {
+    const auto value = Field(json, name, JsonValueType::Boolean);
+    return value ? value.GetBoolean() : fallback;
+}
+
+}
+
+/// Convert the configured capture delay to seconds.
+unsigned CaptureDelaySeconds(CaptureDelay delay) noexcept {
+    switch (delay) {
+    case CaptureDelay::Seconds3: return 3;
+    case CaptureDelay::Seconds5: return 5;
+    case CaptureDelay::Seconds10: return 10;
+    default: return 0;
+    }
+}
+
 Settings DefaultSettings() {
     auto pictures = KnownFolder(FOLDERID_Pictures);
     if (pictures.empty()) {
         pictures = KnownFolder(FOLDERID_Profile);
     }
     return {Hotkey{}, pictures.empty() ? pictures : pictures / L"ScreenshotTool"};
-}
-
 }
 
 std::filesystem::path ResolveSettingsPath(bool portable) {
@@ -60,21 +92,34 @@ Settings LoadSettings(const std::filesystem::path& path) {
             return settings;
         }
         const auto json = JsonObject::Parse(winrt::to_hstring(utf8));
-        if (json.GetNamedNumber(L"version") != 1) {
-            return settings;
+        const auto version = json.GetNamedNumber(L"version", 0);
+        if (version != 1 && version != 2) return settings;
+        if (const auto value = Field(json, L"captureHotkey", JsonValueType::Object)) {
+            const auto shortcut = value.GetObject();
+            const auto modifiersField = Field(shortcut, L"modifiers", JsonValueType::Number);
+            const auto keyField = Field(shortcut, L"virtualKey", JsonValueType::Number);
+            const auto modifiers = modifiersField ? modifiersField.GetNumber() : 0;
+            const auto key = keyField ? keyField.GetNumber() : 0;
+            constexpr UINT allowed = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+            if (modifiers >= 1 && modifiers <= allowed && std::floor(modifiers) == modifiers &&
+                (static_cast<UINT>(modifiers) & ~allowed) == 0 && key >= 1 && key <= 255 && std::floor(key) == key) {
+                settings.captureHotkey = {static_cast<UINT>(modifiers), static_cast<UINT>(key)};
+            }
         }
-        const auto shortcut = json.GetNamedObject(L"captureHotkey");
-        const auto modifiers = shortcut.GetNamedNumber(L"modifiers");
-        const auto key = shortcut.GetNamedNumber(L"virtualKey");
-        const auto directory = std::filesystem::path(json.GetNamedString(L"saveDirectory").c_str());
-        constexpr UINT allowed = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-        if (modifiers < 1 || modifiers > allowed || std::floor(modifiers) != modifiers ||
-            (static_cast<UINT>(modifiers) & ~allowed) != 0 || key < 1 || key > 255 || std::floor(key) != key) {
-            return settings;
+        if (const auto value = Field(json, L"saveDirectory", JsonValueType::String)) {
+            const std::filesystem::path directory(value.GetString().c_str());
+            if (directory.is_absolute()) settings.saveDirectory = directory;
         }
-        settings.captureHotkey = {static_cast<UINT>(modifiers), static_cast<UINT>(key)};
-        if (directory.is_absolute()) {
-            settings.saveDirectory = directory;
+        if (version == 2) {
+            settings.selectionMode = ReadChoice(json, L"selectionMode", settings.selectionMode, SelectionMode::MultiWindow);
+            settings.quickSaveFormat = ReadChoice(json, L"quickSaveFormat", settings.quickSaveFormat, QuickSaveFormat::Jpeg);
+            settings.recordingAudio = ReadChoice(json, L"recordingAudio", settings.recordingAudio, RecordingAudio::Both);
+            settings.captureDelay = ReadChoice(json, L"captureDelay", settings.captureDelay, CaptureDelay::Seconds10);
+            settings.afterCapture = ReadChoice(json, L"afterCapture", settings.afterCapture, AfterCaptureMode::ChooseAction);
+            settings.snapToWindows = ReadFlag(json, L"snapToWindows", settings.snapToWindows);
+            settings.showMagnifier = ReadFlag(json, L"showMagnifier", settings.showMagnifier);
+            settings.keepEditingAfterOutput = ReadFlag(json, L"keepEditingAfterOutput", settings.keepEditingAfterOutput);
+            settings.showHints = ReadFlag(json, L"showHints", settings.showHints);
         }
     } catch (const winrt::hresult_error&) {
         // A broken settings file leaves the defaults available in the tray.
@@ -96,9 +141,18 @@ HRESULT SaveSettings(const std::filesystem::path& path, const Settings& settings
         hotkey.Insert(L"modifiers", JsonValue::CreateNumberValue(settings.captureHotkey.modifiers));
         hotkey.Insert(L"virtualKey", JsonValue::CreateNumberValue(settings.captureHotkey.virtualKey));
         JsonObject json;
-        json.Insert(L"version", JsonValue::CreateNumberValue(1));
+        json.Insert(L"version", JsonValue::CreateNumberValue(2));
         json.Insert(L"captureHotkey", hotkey);
         json.Insert(L"saveDirectory", JsonValue::CreateStringValue(settings.saveDirectory.c_str()));
+        json.Insert(L"selectionMode", JsonValue::CreateNumberValue(static_cast<int>(settings.selectionMode)));
+        json.Insert(L"quickSaveFormat", JsonValue::CreateNumberValue(static_cast<int>(settings.quickSaveFormat)));
+        json.Insert(L"recordingAudio", JsonValue::CreateNumberValue(static_cast<int>(settings.recordingAudio)));
+        json.Insert(L"captureDelay", JsonValue::CreateNumberValue(static_cast<int>(settings.captureDelay)));
+        json.Insert(L"afterCapture", JsonValue::CreateNumberValue(static_cast<int>(settings.afterCapture)));
+        json.Insert(L"snapToWindows", JsonValue::CreateBooleanValue(settings.snapToWindows));
+        json.Insert(L"showMagnifier", JsonValue::CreateBooleanValue(settings.showMagnifier));
+        json.Insert(L"keepEditingAfterOutput", JsonValue::CreateBooleanValue(settings.keepEditingAfterOutput));
+        json.Insert(L"showHints", JsonValue::CreateBooleanValue(settings.showHints));
 
         auto result = AtomicFile::Create(path);
         if (const auto* failure = std::get_if<Failure>(&result)) {

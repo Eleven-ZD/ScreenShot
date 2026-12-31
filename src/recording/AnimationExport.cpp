@@ -7,10 +7,8 @@
 #include <cstring>
 #include <fstream>
 
-#ifdef SCREENSHOT_FULL
 #include <gif_lib.h>
 #include <webp/encode.h>
-#endif
 
 namespace screenshot {
 
@@ -25,7 +23,6 @@ HRESULT SaveRecording(const RecordingArtifact& source, const std::filesystem::pa
     return file.Commit(overwrite);
 }
 
-#ifdef SCREENSHOT_FULL
 namespace {
 
 class GifWriter {
@@ -54,8 +51,8 @@ public:
                EGifPutExtensionTrailer(file_) == GIF_OK ? S_OK : E_FAIL;
     }
 
-    HRESULT Frame(const CpuImage& image, int milliseconds) {
-        GraphicsControlBlock control{DISPOSAL_UNSPECIFIED, false, std::clamp((milliseconds + 5) / 10, 1, 65535), NO_TRANSPARENT_COLOR};
+    HRESULT Frame(const CpuImage& image, int centiseconds) {
+        GraphicsControlBlock control{DISPOSAL_UNSPECIFIED, false, std::clamp(centiseconds, 1, 65535), NO_TRANSPARENT_COLOR};
         GifByteType bytes[4]{};
         EGifGCBToExtension(&control, bytes);
         if (EGifPutExtension(file_, GRAPHICS_EXT_FUNC_CODE, 4, bytes) == GIF_ERROR ||
@@ -163,11 +160,9 @@ CpuImage ReadImage(IMFSample* sample, PointPx native, PointPx output, LONG fallb
 }
 
 }
-#endif
 
 HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions& options,
                         const std::filesystem::path& destination, bool overwrite, std::stop_token stop) {
-#ifdef SCREENSHOT_FULL
     if (!options.fps || options.fps > 30 || !options.maxWidth) return E_INVALIDARG;
     if (stop.stop_requested()) return E_ABORT;
     MediaRuntime runtime;
@@ -181,15 +176,16 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
         winrt::check_hresult(settings->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE));
         winrt::com_ptr<IMFSourceReader> reader;
         winrt::check_hresult(MFCreateSourceReaderFromURL(source.Path().c_str(), settings.get(), reader.put()));
-        winrt::check_hresult(reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE));
-        winrt::check_hresult(reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE));
+        constexpr auto videoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+        winrt::check_hresult(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE));
+        winrt::check_hresult(reader->SetStreamSelection(videoStream, TRUE));
         winrt::com_ptr<IMFMediaType> type;
         winrt::check_hresult(MFCreateMediaType(type.put()));
         winrt::check_hresult(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
         winrt::check_hresult(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32));
-        winrt::check_hresult(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type.get()));
+        winrt::check_hresult(reader->SetCurrentMediaType(videoStream, nullptr, type.get()));
         type = nullptr;
-        winrt::check_hresult(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, type.put()));
+        winrt::check_hresult(reader->GetCurrentMediaType(videoStream, type.put()));
         UINT32 w{}, h{}, rawStride{};
         winrt::check_hresult(MFGetAttributeSize(type.get(), MF_MT_FRAME_SIZE, &w, &h));
         if (w > 16384 || h > 16384 || !w || !h) return E_INVALIDARG;
@@ -204,8 +200,12 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
         WebpWriter webp(stream);
         const bool asGif = options.format == AnimationFormat::Gif;
         winrt::check_hresult(asGif ? gif.Open(stream, output) : webp.Open(output));
-        const auto write = [&](const CpuImage& image, int length) {
-            return asGif ? gif.Frame(image, length) : webp.Frame(image, length);
+        const auto write = [&](const CpuImage& image, int64_t from, int64_t to) {
+            // Quantize cumulative boundaries to avoid accumulating GIF rounding error.
+            const auto delay = asGif ? (to + 50000) / 100000 - (from + 50000) / 100000
+                                     : to / 10000 - from / 10000;
+            if (delay <= 0) return S_OK;
+            return asGif ? gif.Frame(image, static_cast<int>(delay)) : webp.Frame(image, static_cast<int>(delay));
         };
         RecordingClock timeline(0, options.fps);
         CpuImage previous;
@@ -215,7 +215,7 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
             DWORD flags{};
             LONGLONG time{};
             winrt::com_ptr<IMFSample> sample;
-            winrt::check_hresult(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+            winrt::check_hresult(reader->ReadSample(videoStream, 0, nullptr,
                                                        &flags, &time, sample.put()));
             const bool end = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
             const int64_t nextTime = end ? source.duration : time;
@@ -223,8 +223,7 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
                 if (stop.stop_requested()) return E_ABORT;
                 const auto tick = timeline.VideoAt(index++);
                 const auto next = std::min(tick.time + tick.duration, source.duration);
-                const int ms = static_cast<int>(next / 10000 - tick.time / 10000);
-                if (ms > 0) winrt::check_hresult(write(previous, ms));
+                winrt::check_hresult(write(previous, tick.time, next));
             }
             if (end) break;
             if (sample) previous = ReadImage(sample.get(), native, output, stride);
@@ -236,10 +235,6 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
         return stop.stop_requested() ? E_ABORT : temp.Commit(overwrite);
     } catch (const winrt::hresult_error& error) { return error.code(); }
       catch (...) { return E_FAIL; }
-#else
-    (void)source; (void)options; (void)destination; (void)overwrite; (void)stop;
-    return E_NOTIMPL;
-#endif
 }
 
 }

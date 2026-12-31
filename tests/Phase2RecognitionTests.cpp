@@ -1,9 +1,7 @@
 #include "Phase2TestKit.h"
 #include "recognition/RecognitionService.h"
-#ifdef SCREENSHOT_FULL
 #include <ZXing/BitMatrix.h>
 #include <ZXing/MultiFormatWriter.h>
-#endif
 
 using namespace screenshot;
 namespace phase2 {
@@ -16,7 +14,6 @@ void RecognitionCancelled() {
     Check(std::get<Failure>(result).code == E_ABORT, "cancelled work recognized data");
 }
 
-#ifdef SCREENSHOT_FULL
 CpuImage MakeText() {
     constexpr int w=800, h=160;
     BITMAPINFO info{};
@@ -73,13 +70,10 @@ void QrRoundTrip() {
     const auto empty=Recognize({1,3,RecognitionKind::Qr,Solid(16,16,{255,255,255,255})},{});
     Check(std::get<RecognitionResult>(empty).text.empty(),"plain raster yields no QR");
 }
-#endif
 
 }
 void AddRecognitionTests(std::vector<Test>& out) {
     out.push_back({"RecognitionCancelled",RecognitionCancelled});
-#ifdef SCREENSHOT_FULL
     out.insert(out.end(),{{"OcrFixture",OcrFixture},{"OcrMissingData",OcrMissingData},{"QrRoundTrip",QrRoundTrip}});
-#endif
 }
 }

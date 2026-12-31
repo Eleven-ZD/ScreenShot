@@ -3,16 +3,28 @@
 #include "graphics/ImageRenderer.h"
 #include "editor/SelectionInteraction.h"
 
+#include <array>
+
 namespace screenshot {
 
-enum class OverlayEventKind { Move, Press, Release, Key, Cancel, LostCapture };
+enum class OverlayEventKind { Move, Press, DoubleClick, Release, Key, KeyUp, ContextMenu, LostCapture, LostFocus, Activated };
 
 struct OverlayEvent {
     OverlayEventKind kind;
     PointPx position;
     UINT key{};
     HWND window{};
+    bool keyboard{};
+    bool control{};
+    bool shift{};
+    bool alt{};
+    bool space{};
 };
+
+enum class ColorValueFormat { Hex, Rgb };
+
+/// Format the sampled color identically for display and clipboard output.
+void FormatColorValue(wchar_t (&buffer)[32], Bgra8 color, ColorValueFormat format) noexcept;
 
 /// Immutable input snapshot for presenting all monitor overlays.
 struct OverlayViewState {
@@ -24,8 +36,17 @@ struct OverlayViewState {
     std::optional<DocumentView> document;
     std::optional<RectPx> selectedAnnotation;
     bool magnifier{};
+    ColorValueFormat colorFormat{ColorValueFormat::Hex};
     SelectionMode mode{SelectionMode::Rectangle};
     std::shared_ptr<const SelectionMask> mask;
+    PointPx cursorScreen;
+    HMONITOR infoMonitor{};
+    std::optional<RectPx> toolbarScreen;
+    std::array<RectPx, 2> auxiliaryToolbarScreens;
+    bool showHandles{};
+    unsigned hotEdges{};
+    bool showHints{};
+    std::wstring status;
 };
 
 class SelectionOverlay {
@@ -39,7 +60,11 @@ public:
     HRESULT Show(const DesktopTopology& topology);
     /// Coalesce mouse updates so the graphics queue retains only the latest view.
     void Present(OverlayViewState state);
+    /// Restore keyboard input to the editor overlay.
     void Focus() const;
+    /// Update the cursor only when the pointer or capture belongs to the overlay.
+    void SetPointer(LPCWSTR cursor);
+    std::span<const HWND> Windows() const noexcept { return windows_; }
     /// Enable interaction after the initial presentation completes.
     void EnableInput();
     void Close() noexcept;
@@ -55,6 +80,7 @@ private:
     std::shared_ptr<GraphState> state_;
     std::vector<HWND> windows_;
     HWND focus_{};
+    LPCWSTR pointerResource_{};
     bool inputEnabled_{};
 };
 

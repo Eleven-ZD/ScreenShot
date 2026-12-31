@@ -65,8 +65,8 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
         [this, weak = std::weak_ptr<State>(state)](LiveControl action, int first, int last) {
             post_([this, weak, action, first, last] {
                 const auto active = weak.lock();
-                if (!active || active != current_) return;
-                if (action == LiveControl::Cancel) Cancel();
+                if (!active || active != current_ || !CanControl()) return;
+                if (action == LiveControl::Cancel) RequestCancel();
                 if (action == LiveControl::ToggleAuto) AutoToggle();
                 if (action == LiveControl::Complete) {
                     active->leading = first;
@@ -88,6 +88,7 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
             else recorder.emplace(state->options);
             auto previewAt = std::chrono::steady_clock::now() - std::chrono::seconds(1);
             HRESULT status = S_OK;
+            bool clockStarted = false;
             for (;;) {
                 std::optional<std::pair<int64_t, CpuImage>> frame;
                 std::optional<HRESULT> end;
@@ -114,7 +115,18 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
                     });
                 }
                 if (recorder) {
-                    if (frame) status = recorder->Receive(std::move(frame->second), frame->first);
+                    if (frame) {
+                        const auto arrived = GetTickCount64();
+                        status = recorder->Receive(std::move(frame->second), frame->first);
+                        if (!clockStarted && SUCCEEDED(status)) {
+                            clockStarted = true;
+                            post_([this, weak = std::weak_ptr<State>(state), arrived] {
+                                if (const auto active = weak.lock(); active && active == current_ && !ending_) {
+                                    controls_.StartClock(arrived);
+                                }
+                            });
+                        }
+                    }
                     if (SUCCEEDED(status)) status = recorder->Pump(MediaClockNow());
                     if (FAILED(status)) break;
                 }
@@ -152,18 +164,34 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
 }
 
 void LiveCaptureSession::Finish() {
-    if (!current_) return;
+    if (!CanControl()) return;
+    ending_ = true;
     StopAuto();
-    controls_.Update(L"正在收尾…");
+    controls_.SetEnding(L"正在收尾，请等待结果…");
     stream_.Stop(current_->id);
 }
 
 void LiveCaptureSession::Cancel() noexcept {
     if (!current_) return;
+    ending_ = true;
     current_->discard = true;
     StopAuto();
+    controls_.SetEnding(L"正在取消，将返回截图编辑…");
     stream_.Stop(current_->id);
     current_->Terminal(E_ABORT);
+}
+
+/// Confirm user-requested cancellation without affecting shutdown.
+void LiveCaptureSession::RequestCancel() {
+    if (!CanControl()) return;
+    const auto active = current_;
+    const auto foreground = GetForegroundWindow();
+    const auto parent = GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId() ? foreground : owner_;
+    confirmingCancel_ = true;
+    const auto choice = MessageBoxW(parent, L"取消会丢弃本次采集，并返回原截图编辑。继续？",
+                                    L"取消连续采集", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+    confirmingCancel_ = false;
+    if (choice == IDYES && active == current_ && CanControl()) Cancel();
 }
 
 void LiveCaptureSession::Reset() {
@@ -171,6 +199,8 @@ void LiveCaptureSession::Reset() {
     controls_.Close();
     if (worker_.joinable()) worker_.join();
     current_.reset();
+    ending_ = false;
+    confirmingCancel_ = false;
 }
 
 void LiveCaptureSession::AutoToggle() {
@@ -180,12 +210,14 @@ void LiveCaptureSession::AutoToggle() {
     waiting_ = false;
     quiet_ = 0;
     SetTimer(owner_, AutoTimer, 160, nullptr);
+    controls_.SetAutoRunning(true);
     controls_.Update(L"将指针移到原滚动区域。");
 }
 
 void LiveCaptureSession::StopAuto() {
     if (auto_) KillTimer(owner_, AutoTimer);
     auto_ = false;
+    controls_.SetAutoRunning(false);
     waiting_ = false;
     quiet_ = 0;
 }
@@ -213,6 +245,7 @@ void LiveCaptureSession::OnTimer() {
 }
 
 void LiveCaptureSession::ScrollStatus(ScrollUpdate update, std::shared_ptr<const CpuImage> preview) {
+    if (ending_) return;
     if (FAILED(update.status) || update.kind == StitchKind::Ambiguous || update.kind == StitchKind::NoOverlap) {
         StopAuto();
         controls_.Update(FAILED(update.status) ? L"写入失败。已保留先前的长图。" :

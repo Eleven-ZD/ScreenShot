@@ -1,6 +1,7 @@
 #pragma once
 
 #include "editor/SelectionMask.h"
+#include <deque>
 #include <memory>
 
 namespace screenshot {
@@ -11,7 +12,9 @@ enum class SelectionMode { Rectangle, Freeform, MultiWindow };
 class SelectionInteraction {
 public:
     void Cycle();
-    void Reset();
+    void Reset(SelectionMode mode = SelectionMode::Rectangle);
+    bool CancelStroke() noexcept;
+    bool Undo();
     void Press(PointPx point);
     void Move(PointPx point);
     void Release(PointPx point, RectPx window);
@@ -19,6 +22,12 @@ public:
     SelectionMode Mode() const noexcept { return mode_; }
 
 private:
+    struct Draft {
+        std::vector<PointPx> path;
+        std::vector<RectPx> windows;
+    };
+    void Remember();
+    std::deque<Draft> history_;
     SelectionMode mode_{SelectionMode::Rectangle};
     std::vector<PointPx> path_;
     std::vector<PointPx> stroke_;

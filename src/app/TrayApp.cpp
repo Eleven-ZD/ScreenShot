@@ -1,10 +1,11 @@
 #include "app/TrayApp.h"
 
 #include "app/CaptureSession.h"
+#include "ui/ContextMenu.h"
+#include "ui/SettingsWindow.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
-#include <shobjidl.h>
 #include <windowsx.h>
 #include <winrt/base.h>
 
@@ -26,29 +27,18 @@ constexpr UINT ExitPassthroughCommand = 108;
 constexpr UINT FinishLiveCommand = 109;
 constexpr UINT SaveLongCommand = 112;
 constexpr UINT QuitCommand = 106;
-constexpr UINT SaveSettingsCommand = 110;
-constexpr UINT BrowseFolderCommand = 111;
+constexpr UINT CancelLiveCommand = 113;
+constexpr UINT LastRegionCommand = 114;
+constexpr UINT CancelDelayCommand = 115;
+constexpr UINT DelayCommand = 116;
+constexpr UINT CopySavedImagePathCommand = 120;
+constexpr UINT OpenSavedImageFolderCommand = 121;
+constexpr UINT RegionCopyCommand = 122;
+constexpr UINT TogglePinsVisibleCommand = 123;
+constexpr UINT CloseAllPinsCommand = 124;
+constexpr UINT FirstPinItem = 1000;
+constexpr UINT_PTR CaptureDelayTimer = 0x4354;
 constexpr wchar_t TrayClass[] = L"ScreenshotTool.Tray";
-constexpr wchar_t SettingsClass[] = L"ScreenshotTool.Settings";
-
-std::wstring ControlText(HWND control) {
-    const int length = GetWindowTextLengthW(control);
-    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
-    text.resize(static_cast<size_t>(GetWindowTextW(control, text.data(), length + 1)));
-    return text;
-}
-
-UINT FromControlModifiers(BYTE flags) noexcept {
-    return ((flags & HOTKEYF_CONTROL) ? MOD_CONTROL : 0u) |
-           ((flags & HOTKEYF_ALT) ? MOD_ALT : 0u) |
-           ((flags & HOTKEYF_SHIFT) ? MOD_SHIFT : 0u);
-}
-
-BYTE ToControlModifiers(UINT flags) noexcept {
-    return static_cast<BYTE>(((flags & MOD_CONTROL) ? HOTKEYF_CONTROL : 0) |
-                             ((flags & MOD_ALT) ? HOTKEYF_ALT : 0) |
-                             ((flags & MOD_SHIFT) ? HOTKEYF_SHIFT : 0));
-}
 
 }
 
@@ -99,7 +89,7 @@ int TrayApp::Run(HINSTANCE instance, bool portable, bool measure) {
         instance_, window_, measure,
         [this](std::function<void()> action) { return Post(std::move(action)); },
         [this](const std::wstring& message) { Notify(message); },
-        [this] { return settings_.saveDirectory; });
+        [this] { return settings_; });
     AddTrayIcon();
     if (RegisterHotKey(window_, 1, settings_.captureHotkey.modifiers | MOD_NOREPEAT,
                        settings_.captureHotkey.virtualKey)) {
@@ -111,7 +101,7 @@ int TrayApp::Run(HINSTANCE instance, bool portable, bool measure) {
     MSG message{};
     BOOL result{};
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (!settingsWindow_ || !IsDialogMessageW(settingsWindow_, &message)) {
+        if (!DispatchAppWindowKey(message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -160,70 +150,114 @@ bool TrayApp::Post(std::function<void()> action) {
     return false;
 }
 
-void TrayApp::ShowMenu() {
-    const HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        return;
+void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
+    if (stopping_) return;
+    ContextMenuItem delay{0, L"延时区域截图"};
+    delay.children = {{DelayCommand, L"立即"}, {DelayCommand + 1, L"3 秒"}, {DelayCommand + 2, L"5 秒"},
+                      {DelayCommand + 3, L"10 秒"}};
+    const auto currentPins = capture_ ? capture_->CurrentPins() : std::vector<CaptureSession::PinListing>{};
+    const auto pins = currentPins.size();
+    ContextMenuItem current{0, L"当前贴图"};
+    for (size_t i = 0; i < currentPins.size() && i < 0xffffu - FirstPinItem; ++i) {
+        const auto& pin = currentPins[i];
+        auto label = L"贴图 " + std::to_wstring(i + 1) + L" · " + std::to_wstring(pin.size.x) +
+                     L" × " + std::to_wstring(pin.size.y);
+        if (!pin.visible) label += L"（隐藏）";
+        current.children.emplace_back(FirstPinItem + static_cast<UINT>(i), std::move(label));
     }
-    AppendMenuW(menu, MF_STRING, RegionCommand, L"区域截图");
-    AppendMenuW(menu, MF_STRING, WindowCommand, L"截取活动窗口");
-    AppendMenuW(menu, MF_STRING, DesktopCommand, L"截取所有显示器");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, PastePinCommand, L"粘贴为贴图");
-    AppendMenuW(menu, MF_STRING, RestorePinCommand, L"恢复最近贴图");
-    AppendMenuW(menu, MF_STRING, ExitPassthroughCommand, L"退出贴图穿透");
-    if (capture_ && capture_->IsStreaming()) AppendMenuW(menu, MF_STRING, FinishLiveCommand, L"结束连续采集");
-    if (capture_ && capture_->HasLongCapture()) AppendMenuW(menu, MF_STRING, SaveLongCommand, L"保存超长截图");
-    AppendMenuW(menu, MF_STRING, SettingsCommand, L"设置");
-    AppendMenuW(menu, MF_STRING, QuitCommand, L"退出");
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(window_);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, cursor.x, cursor.y, 0, window_, nullptr);
-    PostMessageW(window_, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    if (current.children.empty()) current.children.emplace_back(0, L"暂无贴图", L"", false);
+    ContextMenuItem pinMenu{0, L"贴图 · " + std::to_wstring(pins) + L" 张"};
+    pinMenu.children = {
+        {PastePinCommand, L"粘贴为贴图"},
+        {RestorePinCommand, L"恢复最近贴图", {}, capture_ && capture_->HasRestorablePin()},
+        {},
+        {TogglePinsVisibleCommand, capture_ && capture_->AnyPinVisible() ? L"隐藏所有贴图" : L"显示所有贴图", {}, pins != 0},
+        {ExitPassthroughCommand, L"退出贴图穿透", {}, pins != 0},
+        {CloseAllPinsCommand, L"关闭全部贴图…", {}, pins != 0}
+    };
+    pinMenu.children.push_back(std::move(current));
+    std::vector<ContextMenuItem> items{
+        {RegionCommand, L"区域截图", hotkeyId_ ? ShortcutLabel(settings_.captureHotkey) : L""},
+        {RegionCopyCommand, L"截图并复制"},
+        {WindowCommand, L"截取活动窗口"},
+        {DesktopCommand, L"截取所有显示器"},
+        {LastRegionCommand, L"重拍上次区域", {}, capture_ && capture_->HasLastRegion()},
+        std::move(delay),
+        {},
+        std::move(pinMenu)
+    };
+    if (pendingCapture_) items.insert(items.begin(), ContextMenuItem{CancelDelayCommand, L"取消延时截图"});
+    if (capture_ && (capture_->IsStreaming() || capture_->HasLongCapture())) {
+        items.emplace_back();
+        if (capture_->IsStreaming()) {
+            const bool canFinish = capture_->CanControlLive();
+            items.emplace_back(FinishLiveCommand, L"完成连续采集", L"", canFinish);
+            items.emplace_back(CancelLiveCommand, L"取消采集并返回编辑", L"", canFinish);
+        }
+        if (capture_->HasLongCapture()) items.emplace_back(SaveLongCommand, L"保存超长截图");
+    }
+    if (capture_ && capture_->HasLastSavedImage()) {
+        items.emplace_back();
+        ContextMenuItem saved{0, L"最近保存的截图"};
+        saved.children = {{CopySavedImagePathCommand, L"复制文件路径"}, {OpenSavedImageFolderCommand, L"打开所在文件夹"}};
+        items.push_back(std::move(saved));
+    }
+    items.emplace_back();
+    items.emplace_back(SettingsCommand, L"设置");
+    items.emplace_back(QuitCommand, L"退出");
+
+    NOTIFYICONIDENTIFIER icon{sizeof(icon), window_, IconId, {}};
+    RECT bounds{};
+    ContextMenuPlacement placement{TPM_BOTTOMALIGN | TPM_VERTICAL, std::nullopt};
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&icon, &bounds))) {
+        placement.exclude = RectPx{bounds.left, bounds.top, bounds.right, bounds.bottom};
+        if (keyboard || !placement.exclude->Contains(anchor)) {
+            anchor = {bounds.left + (bounds.right - bounds.left) / 2, bounds.top};
+        }
+    } else if (keyboard || anchor == PointPx{-1, -1}) {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        anchor = {cursor.x, cursor.y};
+    }
+    const HWND owner = window_;
+    SetForegroundWindow(owner);
+    showingMenu_ = true;
+    const auto command = ShowContextMenu(owner, anchor, items, placement);
+    showingMenu_ = false;
+    if (stopping_ || !IsWindow(owner)) return;
+    PostMessageW(owner, WM_NULL, 0, 0);
+    if (capture_ && command >= FirstPinItem && command - FirstPinItem < currentPins.size()) {
+        capture_->RevealPin(currentPins[command - FirstPinItem].pin);
+    } else if (command) {
+        SendMessageW(owner, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+    } else {
+        Shell_NotifyIconW(NIM_SETFOCUS, &trayIcon_);
+    }
+    if (pendingCapture_ && GetTickCount64() >= captureDeadline_) PostMessageW(owner, WM_TIMER, CaptureDelayTimer, 0);
 }
 
 void TrayApp::ShowSettings() {
-    if (settingsWindow_) {
-        SetForegroundWindow(settingsWindow_);
-        return;
+    if (!settingsWindow_) {
+        settingsWindow_ = std::make_unique<SettingsWindow>(instance_, window_,
+            [this](Settings requested) { return ApplySettings(std::move(requested)); });
     }
-    WNDCLASSW windowClass{};
-    windowClass.lpfnWndProc = SettingsProc;
-    windowClass.hInstance = instance_;
-    windowClass.lpszClassName = SettingsClass;
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-    RegisterClassW(&windowClass);
-    const UINT dpi = GetDpiForSystem();
-    RECT bounds{0, 0, MulDiv(480, dpi, 96), MulDiv(165, dpi, 96)};
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_TOOLWINDOW, dpi);
-    settingsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, SettingsClass, L"截图工具设置", style,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left,
-                                      bounds.bottom - bounds.top, window_, nullptr, instance_, this);
-    if (settingsWindow_) {
-        ShowWindow(settingsWindow_, SW_SHOW);
-        SetForegroundWindow(settingsWindow_);
-        SetFocus(hotkeyInput_);
-    }
+    settingsWindow_->Show(settings_, hotkeyId_ != 0);
 }
 
 // Commit configuration before releasing the previous hotkey registration.
-HRESULT TrayApp::ApplySettings(Settings requested) {
+SettingsSaveResult TrayApp::ApplySettings(Settings requested) {
     const bool changeRegistration = !hotkeyId_ || requested.captureHotkey != settings_.captureHotkey;
     const int newId = hotkeyId_ == 1 ? 2 : 1;
     if (changeRegistration && !RegisterHotKey(window_, newId,
             requested.captureHotkey.modifiers | MOD_NOREPEAT, requested.captureHotkey.virtualKey)) {
-        return LastErrorResult();
+        return SettingsSaveResult::HotkeyUnavailable;
     }
     const HRESULT saved = SaveSettings(settingsPath_, requested);
     if (FAILED(saved)) {
         if (changeRegistration) {
             UnregisterHotKey(window_, newId);
         }
-        return saved;
+        return SettingsSaveResult::WriteFailed;
     }
     if (changeRegistration) {
         if (hotkeyId_) {
@@ -232,10 +266,51 @@ HRESULT TrayApp::ApplySettings(Settings requested) {
         hotkeyId_ = newId;
     }
     settings_ = std::move(requested);
-    return S_OK;
+    return SettingsSaveResult::Saved;
 }
 
-void TrayApp::StartCapture(CaptureCommand command) {
+/// Schedule the capture without reading the desktop until the deadline.
+void TrayApp::StartCapture(CaptureCommand command, std::optional<CaptureDelay> oneTime) {
+    if (stopping_ || !capture_ || !capture_->CanStart()) return;
+    CancelCaptureDelay();
+    const auto seconds = CaptureDelaySeconds(oneTime.value_or(settings_.captureDelay));
+    if (!seconds) {
+        CaptureNow(command);
+        return;
+    }
+    if (!SetTimer(window_, CaptureDelayTimer, seconds * 1000, nullptr)) {
+        Notify(L"无法设置截图倒计时，请重试。");
+        return;
+    }
+    pendingCapture_ = command;
+    captureDeadline_ = GetTickCount64() + seconds * 1000;
+    UpdateTrayTip();
+}
+
+void TrayApp::CancelCaptureDelay() {
+    if (!pendingCapture_) return;
+    KillTimer(window_, CaptureDelayTimer);
+    pendingCapture_.reset();
+    UpdateTrayTip();
+}
+
+void TrayApp::FinishCaptureDelay() {
+    if (showingMenu_ || !pendingCapture_ || GetTickCount64() < captureDeadline_) return;
+    const auto command = *pendingCapture_;
+    CancelCaptureDelay();
+    if (capture_ && capture_->CanStart()) CaptureNow(command);
+    else Notify(L"当前编辑或采集尚未结束，延时截图已取消。");
+}
+
+void TrayApp::UpdateTrayTip() {
+    wcscpy_s(trayIcon_.szTip, pendingCapture_ ? L"截图工具 · 等待延时截图，可右键取消" : L"截图工具");
+    auto icon = trayIcon_;
+    icon.uFlags = NIF_TIP | NIF_SHOWTIP;
+    Shell_NotifyIconW(NIM_MODIFY, &icon);
+}
+
+/// Resolve the target window when the new capture actually starts.
+void TrayApp::CaptureNow(CaptureCommand command) {
     if (stopping_ || !capture_) {
         return;
     }
@@ -262,6 +337,7 @@ void TrayApp::Stop() {
         dispatch_.clear();
     }
     // Keep the session alive until any nested dialog and the main loop return.
+    CancelCaptureDelay();
     if (capture_) {
         capture_->Cancel();
     }
@@ -310,7 +386,7 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case TrayMessage:
         if (LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == NIN_KEYSELECT) {
-            ShowMenu();
+            ShowMenu({GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam)}, LOWORD(lParam) == NIN_KEYSELECT);
         } else if (LOWORD(lParam) == NIN_SELECT) {
             StartCapture(CaptureCommand::Region);
         }
@@ -331,15 +407,20 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_HOTKEY:
         if (hotkeyId_ && wParam == static_cast<WPARAM>(hotkeyId_)) {
-            StartCapture(CaptureCommand::Region);
+            if (!settingsWindow_ || !settingsWindow_->CapturingHotkey()) StartCapture(CaptureCommand::Region);
         }
         return 0;
     case WM_TIMER:
+        if (wParam == CaptureDelayTimer) {
+            FinishCaptureDelay();
+            return 0;
+        }
         if (capture_) {
             capture_->OnTimer(wParam);
         }
         return 0;
     case WM_DISPLAYCHANGE:
+        CancelCaptureDelay();
         if (capture_) {
             capture_->OnTopologyChanged();
         }
@@ -347,13 +428,24 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case RegionCommand: StartCapture(CaptureCommand::Region); break;
+        case RegionCopyCommand: StartCapture(CaptureCommand::RegionCopy); break;
         case WindowCommand: StartCapture(CaptureCommand::ActiveWindow); break;
         case DesktopCommand: StartCapture(CaptureCommand::AllDisplays); break;
+        case LastRegionCommand: StartCapture(CaptureCommand::LastRegion); break;
+        case CancelDelayCommand: CancelCaptureDelay(); break;
+        case DelayCommand: case DelayCommand + 1: case DelayCommand + 2: case DelayCommand + 3:
+            StartCapture(CaptureCommand::Region, static_cast<CaptureDelay>(LOWORD(wParam) - DelayCommand));
+            break;
         case PastePinCommand: if (capture_) capture_->PastePin(); break;
         case RestorePinCommand: if (capture_) capture_->RestorePin(); break;
         case ExitPassthroughCommand: if (capture_) capture_->ExitPinPassthrough(); break;
+        case TogglePinsVisibleCommand: if (capture_) capture_->TogglePinsVisible(); break;
+        case CloseAllPinsCommand: if (capture_) capture_->CloseAllPins(); break;
         case FinishLiveCommand: if (capture_) capture_->FinishLive(); break;
+        case CancelLiveCommand: if (capture_) capture_->CancelLive(); break;
         case SaveLongCommand: if (capture_) capture_->SaveLongCapture(); break;
+        case CopySavedImagePathCommand: if (capture_) capture_->CopyLastSavedPath(); break;
+        case OpenSavedImageFolderCommand: if (capture_) capture_->OpenLastSavedFolder(); break;
         case SettingsCommand: ShowSettings(); break;
         case QuitCommand: Stop(); break;
         }
@@ -367,83 +459,6 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     default:
         return DefWindowProcW(window_, message, wParam, lParam);
     }
-}
-
-LRESULT CALLBACK TrayApp::SettingsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_NCCREATE) {
-        const auto create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-    }
-    const auto app = reinterpret_cast<TrayApp*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    return app ? app->HandleSettingsMessage(window, message, wParam, lParam)
-               : DefWindowProcW(window, message, wParam, lParam);
-}
-
-LRESULT TrayApp::HandleSettingsMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_CREATE: {
-        const UINT dpi = GetDpiForWindow(window);
-        const auto child = [&](const wchar_t* type, const wchar_t* text, DWORD style,
-                               int x, int y, int width, int height, UINT id = 0) {
-            const auto dip = [dpi](int value) { return MulDiv(value, dpi, 96); };
-            HWND control = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style,
-                dip(x), dip(y), dip(width), dip(height), window,
-                reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance_, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-            return control;
-        };
-        child(L"STATIC", L"截图快捷键", 0, 16, 20, 105, 22);
-        hotkeyInput_ = child(HOTKEY_CLASSW, L"", WS_TABSTOP | WS_BORDER, 125, 16, 205, 25);
-        SendMessageW(hotkeyInput_, HKM_SETHOTKEY,
-                     MAKEWORD(settings_.captureHotkey.virtualKey, ToControlModifiers(settings_.captureHotkey.modifiers)), 0);
-        child(L"STATIC", L"快速保存目录", 0, 16, 59, 105, 22);
-        folderInput_ = child(L"EDIT", settings_.saveDirectory.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                             125, 54, 245, 26);
-        child(L"BUTTON", L"浏览", WS_TABSTOP, 380, 54, 78, 26, BrowseFolderCommand);
-        child(L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 365, 112, 93, 30, SaveSettingsCommand);
-        return 0;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wParam) == BrowseFolderCommand) {
-            winrt::com_ptr<IFileOpenDialog> dialog;
-            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                           IID_PPV_ARGS(dialog.put())))) {
-                dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-                winrt::com_ptr<IShellItem> result;
-                PWSTR path{};
-                if (SUCCEEDED(dialog->Show(window)) && SUCCEEDED(dialog->GetResult(result.put())) &&
-                    SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-                    SetWindowTextW(folderInput_, path);
-                    CoTaskMemFree(path);
-                }
-            }
-        }
-        if (LOWORD(wParam) == SaveSettingsCommand || LOWORD(wParam) == IDOK) {
-            const WORD raw = static_cast<WORD>(SendMessageW(hotkeyInput_, HKM_GETHOTKEY, 0, 0));
-            const Hotkey shortcut{FromControlModifiers(HIBYTE(raw)), LOBYTE(raw)};
-            const auto directory = std::filesystem::path(ControlText(folderInput_));
-            if (!shortcut.modifiers || !shortcut.virtualKey || !directory.is_absolute()) {
-                MessageBoxW(window, L"请选择带修饰键的快捷键，并填写完整保存路径。", L"设置", MB_ICONWARNING);
-            } else if (SUCCEEDED(ApplySettings({shortcut, directory}))) {
-                DestroyWindow(window);
-            } else {
-                MessageBoxW(window, L"设置保存失败。请检查快捷键是否被占用、设置目录是否可写。", L"设置", MB_ICONWARNING);
-            }
-        }
-        if (LOWORD(wParam) == IDCANCEL) {
-            DestroyWindow(window);
-        }
-        return 0;
-    case WM_CLOSE:
-        DestroyWindow(window);
-        return 0;
-    case WM_NCDESTROY:
-        settingsWindow_ = nullptr;
-        hotkeyInput_ = nullptr;
-        folderInput_ = nullptr;
-        break;
-    }
-    return DefWindowProcW(window, message, wParam, lParam);
 }
 
 }

@@ -1,6 +1,7 @@
 #include "editor/AnnotationDocument.h"
 
 #include <algorithm>
+#include <cwchar>
 
 namespace screenshot {
 
@@ -28,9 +29,25 @@ void MoveAnnotation(Annotation& annotation, PointPx delta) noexcept {
     }
 }
 
+PointPx ConstrainAnnotationOffset(RectPx bounds, RectPx crop, PointPx offset) noexcept {
+    if (bounds.Empty() || crop.Empty()) return {};
+    return {std::clamp(offset.x, std::min(0, crop.left - bounds.left), std::max(0, crop.right - bounds.right)),
+            std::clamp(offset.y, std::min(0, crop.top - bounds.top), std::max(0, crop.bottom - bounds.bottom))};
+}
+
 AnnotationDocument::AnnotationDocument(ImageSource source, RectPx crop,
-                                       std::shared_ptr<const SelectionMask> mask)
-    : source_(std::move(source)), mask_(std::move(mask)), history_{{Intersect(crop, ImageBounds(source_)), {}}} {}
+                                       std::shared_ptr<const SelectionMask> mask,
+                                       std::vector<std::shared_ptr<const Annotation>> initial)
+    : source_(std::move(source)), mask_(std::move(mask)),
+      history_{{Intersect(crop, ImageBounds(source_)), std::move(initial), 0}} {
+    for (const auto& annotation : history_.front().annotations) {
+        nextId_ = std::max(nextId_, annotation->id + 1);
+        if (annotation->tool == AnnotationTool::Number && !annotation->text.empty() && annotation->text.size() <= 9 &&
+            std::ranges::all_of(annotation->text, [](wchar_t letter) { return letter >= L'0' && letter <= L'9'; })) {
+            nextNumber_ = std::max<uint64_t>(nextNumber_, std::wcstoull(annotation->text.c_str(), nullptr, 10) + 1);
+        }
+    }
+}
 
 AnnotationId AnnotationDocument::Add(Annotation annotation) {
     annotation.id = nextId_++;
@@ -77,7 +94,7 @@ bool AnnotationDocument::SetCrop(RectPx crop) {
 }
 
 bool AnnotationDocument::Undo() {
-    if (!cursor_) {
+    if (!CanUndo()) {
         return false;
     }
     --cursor_;
@@ -85,11 +102,17 @@ bool AnnotationDocument::Undo() {
 }
 
 bool AnnotationDocument::Redo() {
-    if (cursor_ + 1 == history_.size()) {
+    if (!CanRedo()) {
         return false;
     }
     ++cursor_;
     return true;
+}
+
+std::shared_ptr<const Annotation> AnnotationDocument::Find(AnnotationId id) const {
+    const auto& annotations = history_[cursor_].annotations;
+    const auto found = std::ranges::find_if(annotations, [id](const auto& item) { return item->id == id; });
+    return found == annotations.end() ? nullptr : *found;
 }
 
 DocumentView AnnotationDocument::Freeze() const {
@@ -98,6 +121,7 @@ DocumentView AnnotationDocument::Freeze() const {
 }
 
 void AnnotationDocument::Record(State state) {
+    state.revision = nextRevision_++;
     history_.resize(cursor_ + 1);
     history_.push_back(std::move(state));
     if (history_.size() > 101) {

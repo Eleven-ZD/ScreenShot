@@ -61,6 +61,23 @@ std::vector<TilePlacement> PlanTiles(RectPx selection, std::span<const RectPx> s
     return tiles;
 }
 
+RectPx NudgeCrop(RectPx crop, PointPx delta, RectPx bounds, bool resize) noexcept {
+    if (crop.Empty() || Intersect(crop, bounds) != crop) return crop;
+    if (resize) {
+        const RectPx candidate{crop.left, crop.top,
+            std::clamp(crop.right + delta.x, crop.left + 1, bounds.right),
+            std::clamp(crop.bottom + delta.y, crop.top + 1, bounds.bottom)};
+        return FitsImageLimits(candidate) ? candidate : crop;
+    }
+    return Offset(crop, std::clamp(delta.x, bounds.left - crop.left, bounds.right - crop.right),
+                        std::clamp(delta.y, bounds.top - crop.top, bounds.bottom - crop.bottom));
+}
+
+std::optional<RectPx> RestoreRegion(RectPx world, RectPx desktopBounds) noexcept {
+    if (!FitsImageLimits(world) || Intersect(world, desktopBounds) != world) return std::nullopt;
+    return Offset(world, -desktopBounds.left, -desktopBounds.top);
+}
+
 bool FitsImageLimits(RectPx crop) noexcept {
     const auto width = static_cast<int64_t>(crop.right) - crop.left;
     const auto height = static_cast<int64_t>(crop.bottom) - crop.top;

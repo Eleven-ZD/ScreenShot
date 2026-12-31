@@ -1,5 +1,6 @@
 #include "ui/PinWindow.h"
 #include "ui/PinContent.h"
+#include "ui/ContextMenu.h"
 
 #include <windowsx.h>
 
@@ -19,6 +20,9 @@ constexpr UINT RotateRightCommand = 105;
 constexpr UINT PassthroughCommand = 106;
 constexpr UINT RecognizeCommand = 107;
 constexpr UINT ScanCommand = 108;
+constexpr UINT ResetZoomCommand = 109;
+constexpr UINT UndoApplyCommand = 110;
+constexpr UINT SaveCommand = 111;
 constexpr UINT OpacityCommand = 200;
 
 }
@@ -142,7 +146,7 @@ HRESULT PinWindow::SetPassthrough(bool enabled) {
     if (!enabled) {
         if (passthrough_) {
             DestroyWindow(std::exchange(passthrough_, nullptr));
-            if (window_) ShowWindow(window_, SW_SHOWNOACTIVATE);
+            if (window_ && visible_) ShowWindow(window_, SW_SHOWNOACTIVATE);
         }
         return S_OK;
     }
@@ -217,9 +221,24 @@ HRESULT PinWindow::PublishPassthrough(const CpuImage& image, uint64_t revision) 
     }
     if (passthrough_) DestroyWindow(passthrough_);
     passthrough_ = target;
-    ShowWindow(target, SW_SHOWNOACTIVATE);
+    if (visible_) ShowWindow(target, SW_SHOWNOACTIVATE);
     ShowWindow(window_, SW_HIDE);
+    notice_(L"贴图已启用鼠标穿透。可从托盘退出穿透。");
     return S_OK;
+}
+
+void PinWindow::SetVisible(bool visible) {
+    if (!window_ || visible_ == visible) return;
+    visible_ = visible;
+    ShowWindow(passthrough_ ? passthrough_ : window_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (visible && !passthrough_) ScheduleDraw();
+}
+
+void PinWindow::Reveal() {
+    if (!window_) return;
+    SetVisible(true);
+    SetWindowPos(passthrough_ ? passthrough_ : window_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
 void PinWindow::Close() noexcept {
@@ -306,43 +325,55 @@ void PinWindow::ScheduleDraw() {
     });
 }
 
-void PinWindow::Menu() {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        return;
+void PinWindow::Menu(PointPx anchor) {
+    const HWND owner = window_;
+    ContextMenuItem opacity{0, L"不透明度"};
+    const auto current = static_cast<UINT>(std::lround(opacity_ * 100));
+    for (UINT percent : {100, 80, 60, 40, 20}) {
+        opacity.children.emplace_back(OpacityCommand + percent, std::to_wstring(percent) + L"%", L"", true,
+                                      percent == current);
     }
-    AppendMenuW(menu, MF_STRING, EditCommand, L"继续编辑");
-    AppendMenuW(menu, MF_STRING, CopyCommand, L"复制");
-    AppendMenuW(menu, MF_STRING, RotateLeftCommand, L"逆时针旋转");
-    AppendMenuW(menu, MF_STRING, RotateRightCommand, L"顺时针旋转");
-    AppendMenuW(menu, MF_STRING, PassthroughCommand, L"鼠标穿透");
-    AppendMenuW(menu, MF_STRING, RecognizeCommand, L"文字识别");
-    AppendMenuW(menu, MF_STRING, ScanCommand, L"二维码");
-    HMENU opacity = CreatePopupMenu();
-    if (opacity) {
-        for (UINT percent : {100, 80, 60, 40, 20}) {
-            const auto title = std::to_wstring(percent) + L"%";
-            AppendMenuW(opacity, MF_STRING, OpacityCommand + percent, title.c_str());
+    const ContextMenuItem items[]{
+        {EditCommand, L"继续编辑", L"F2"},
+        {UndoApplyCommand, L"撤销上次应用", {}, undoApplyAvailable_},
+        {CopyCommand, L"复制贴图", L"Ctrl+C"},
+        {SaveCommand, L"保存贴图…", L"Ctrl+S"},
+        {RecognizeCommand, L"文字识别"},
+        {ScanCommand, L"二维码识别"},
+        {},
+        {RotateLeftCommand, L"向左旋转 90°"},
+        {RotateRightCommand, L"向右旋转 90°"},
+        {ResetZoomCommand, L"原始大小"},
+        std::move(opacity),
+        {PassthroughCommand, L"启用鼠标穿透（可从托盘恢复）"},
+        {},
+        {CloseCommand, L"关闭贴图"}
+    };
+    SetForegroundWindow(owner);
+    const auto command = ShowContextMenu(owner, anchor, items);
+    if (window_ != owner || !IsWindow(owner) || passthrough_) return;
+    switch (command) {
+    case EditCommand: action_(*this, PinAction::Edit); break;
+    case UndoApplyCommand: action_(*this, PinAction::UndoApply); break;
+    case CopyCommand: action_(*this, PinAction::Copy); break;
+    case SaveCommand: action_(*this, PinAction::Save); break;
+    case RotateLeftCommand: RotateBy(-1); break;
+    case RotateRightCommand: RotateBy(1); break;
+    case ResetZoomCommand: SetZoom(1.f); break;
+    case PassthroughCommand:
+        if (MessageBoxW(owner, L"穿透后鼠标会直接点到贴图后方。可在托盘选择“退出贴图穿透”恢复。",
+                        L"启用鼠标穿透", MB_OKCANCEL | MB_DEFBUTTON2) == IDOK && window_ == owner) {
+            if (FAILED(SetPassthrough(true))) notice_(L"无法启用贴图鼠标穿透。");
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity), L"不透明度");
-    }
-    AppendMenuW(menu, MF_STRING, CloseCommand, L"关闭");
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(window_);
-    const auto command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, cursor.x, cursor.y,
-                                        0, window_, nullptr);
-    DestroyMenu(menu);
-    if (command == RotateLeftCommand) RotateBy(-1);
-    if (command == RotateRightCommand) RotateBy(1);
-    if (command == PassthroughCommand && FAILED(SetPassthrough(true))) notice_(L"贴图太大，无法启用穿透。");
-    if (command == RecognizeCommand) action_(*this, PinAction::Recognize);
-    if (command == ScanCommand) action_(*this, PinAction::ScanCode);
-    if (command == EditCommand) action_(*this, PinAction::Edit);
-    if (command == CopyCommand) action_(*this, PinAction::Copy);
-    if (command == CloseCommand) action_(*this, PinAction::Close);
-    if (command >= OpacityCommand + 20 && command <= OpacityCommand + 100) {
-        SetOpacity(static_cast<float>(command - OpacityCommand) / 100);
+        break;
+    case RecognizeCommand: action_(*this, PinAction::Recognize); break;
+    case ScanCommand: action_(*this, PinAction::ScanCode); break;
+    case CloseCommand: action_(*this, PinAction::Close); break;
+    default:
+        if (command >= OpacityCommand + 20 && command <= OpacityCommand + 100) {
+            SetOpacity(static_cast<float>(command - OpacityCommand) / 100);
+        }
+        break;
     }
 }
 
@@ -372,9 +403,18 @@ LRESULT PinWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEWHEEL:
         SetZoom(zoom_ * std::pow(1.12f, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA));
         return 0;
-    case WM_RBUTTONUP:
+    case WM_KEYDOWN:
+        if (wParam == VK_F2) {
+            action_(*this, PinAction::Edit);
+            return 0;
+        }
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && (wParam == 'C' || wParam == 'S')) {
+            action_(*this, wParam == 'C' ? PinAction::Copy : PinAction::Save);
+            return 0;
+        }
+        break;
     case WM_CONTEXTMENU:
-        Menu();
+        Menu(ContextMenuPoint(window_, lParam));
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
@@ -391,8 +431,9 @@ LRESULT PinWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         action_(*this, PinAction::Close);
         return 0;
     default:
-        return DefWindowProcW(window_, message, wParam, lParam);
+        break;
     }
+    return DefWindowProcW(window_, message, wParam, lParam);
 }
 
 }

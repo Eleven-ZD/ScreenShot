@@ -58,11 +58,48 @@ void SettingsDefaults() {
 void SettingsRoundTrip() {
     TestDirectory temporary;
     const auto path = temporary.path / L"settings.json";
-    const Settings settings{{MOD_ALT | MOD_SHIFT, 'F'}, temporary.path / L"截图目录"};
+    Settings settings{{MOD_ALT | MOD_SHIFT, 'F'}, temporary.path / L"截图目录"};
+    settings.selectionMode = SelectionMode::MultiWindow;
+    settings.quickSaveFormat = QuickSaveFormat::Jpeg;
+    settings.recordingAudio = RecordingAudio::Both;
+    settings.captureDelay = CaptureDelay::Seconds5;
+    settings.afterCapture = AfterCaptureMode::ChooseAction;
+    settings.snapToWindows = false;
+    settings.showMagnifier = false;
+    settings.keepEditingAfterOutput = false;
+    settings.showHints = false;
     Check(SUCCEEDED(SaveSettings(path, settings)), "settings save failed");
-    const Settings result = LoadSettings(path);
-    Check(result.captureHotkey == settings.captureHotkey, "hotkey round trip");
-    Check(result.saveDirectory == settings.saveDirectory, "Unicode folder round trip");
+    Check(LoadSettings(path) == settings, "all settings and Unicode folder should round trip");
+}
+
+/// Check that legacy values survive and malformed new fields fall back individually.
+void SettingsUpgrade() {
+    TestDirectory temporary;
+    const auto path = temporary.path / L"settings.json";
+    std::ofstream(path) << R"({"version":1,"captureHotkey":{"modifiers":3,"virtualKey":70},"saveDirectory":"C:/Shots"})";
+    auto result = LoadSettings(path);
+    Check(result.captureHotkey == Hotkey{3, 'F'} && result.saveDirectory == L"C:/Shots", "legacy settings were lost");
+    Check(result.keepEditingAfterOutput && result.showMagnifier, "legacy file should get new defaults");
+    std::ofstream(path) << R"({"version":2,"captureHotkey":{"modifiers":"invalid","virtualKey":70},"quickSaveFormat":88,"showMagnifier":false})";
+    result = LoadSettings(path);
+    Check(result.captureHotkey == Hotkey{} && result.quickSaveFormat == QuickSaveFormat::Png && !result.showMagnifier,
+          "invalid fields should not reset valid choices");
+}
+
+/// An undone revision must retain its identity even when its redo branch is replaced.
+void StableAnnotationRevision() {
+    auto source = std::make_shared<const CpuImage>(CpuImage::Allocate(10, 10));
+    Annotation prior;
+    prior.id = 10;
+    prior.points = {{1, 1}, {3, 3}};
+    AnnotationDocument document(source, {0, 0, 10, 10}, {}, {std::make_shared<const Annotation>(prior)});
+    const auto baseline = document.Revision();
+    Check(!document.CanUndo() && document.Freeze().annotations.front()->id == 10, "load as clean baseline");
+    Check(document.Add(prior) == 11, "new ID must follow loaded marks");
+    const auto oldBranch = document.Revision();
+    Check(document.Undo() && document.Revision() == baseline, "undo restores identity");
+    Check(document.SetCrop({1, 1, 9, 9}) && document.Revision() != oldBranch && !document.CanRedo(),
+          "replacing the redo branch must produce a different identity");
 }
 
 void CrossMonitorCrop() {
@@ -180,7 +217,8 @@ int main(int argc, char* argv[]) {
         const std::string_view name = argc == 2 ? argv[1] : "";
         struct Test { std::string_view name; void (*run)(); };
         const Test tests[] = {
-            {"SettingsDefaults", SettingsDefaults}, {"SettingsRoundTrip", SettingsRoundTrip},
+            {"SettingsDefaults", SettingsDefaults}, {"SettingsRoundTrip", SettingsRoundTrip}, {"SettingsUpgrade", SettingsUpgrade},
+            {"StableAnnotationRevision", StableAnnotationRevision},
             {"CrossMonitorCrop", CrossMonitorCrop}, {"StaleCaptureResult", StaleCaptureResult},
             {"AnnotationHistory", AnnotationHistory}, {"PngAlphaRoundTrip", PngAlphaRoundTrip},
             {"JpegFlattensAlpha", JpegFlattensAlpha}, {"ExportKeepsOriginalOnFailure", ExportKeepsOriginalOnFailure},

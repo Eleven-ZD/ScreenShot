@@ -16,7 +16,8 @@ HRESULT ScrollTileStore::Append(const CpuImage& image, int sourceStart, int repl
     const int origin = oldExtent - replaceTail;
     if (static_cast<int64_t>(origin) + extent - sourceStart > INT_MAX) return E_INVALIDARG;
     if (!file_) {
-        auto file = AtomicFile::Create(std::filesystem::temp_directory_path() / L"ScreenshotTool-scroll");
+        const auto directory = cacheDirectory_.empty() ? std::filesystem::temp_directory_path() : cacheDirectory_;
+        auto file = AtomicFile::Create(directory / L"ScreenshotTool-scroll");
         if (const auto* failure = std::get_if<Failure>(&file)) return failure->code;
         file_.emplace(std::get<AtomicFile>(std::move(file)));
     }

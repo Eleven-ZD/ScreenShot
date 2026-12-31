@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "editor/SelectionInteraction.h"
 
 #include <filesystem>
 
@@ -12,10 +13,32 @@ struct Hotkey {
     bool operator==(const Hotkey&) const = default;
 };
 
+enum class QuickSaveFormat { Png, Jpeg };
+enum class RecordingAudio { Silent, System, Microphone, Both };
+enum class CaptureDelay { Immediate, Seconds3, Seconds5, Seconds10 };
+enum class AfterCaptureMode { Editor, ChooseAction };
+
+unsigned CaptureDelaySeconds(CaptureDelay delay) noexcept;
+
 struct Settings {
     Hotkey captureHotkey;
     std::filesystem::path saveDirectory;
+    SelectionMode selectionMode{SelectionMode::Rectangle};
+    QuickSaveFormat quickSaveFormat{QuickSaveFormat::Png};
+    RecordingAudio recordingAudio{RecordingAudio::Silent};
+    CaptureDelay captureDelay{CaptureDelay::Immediate};
+    AfterCaptureMode afterCapture{AfterCaptureMode::Editor};
+    bool snapToWindows{true};
+    bool showMagnifier{true};
+    bool keepEditingAfterOutput{true};
+    bool showHints{true};
+    bool operator==(const Settings&) const = default;
 };
+
+/// Resolve the default values for new configurations and the settings reset action.
+Settings DefaultSettings();
+
+enum class SettingsSaveResult { Saved, HotkeyUnavailable, WriteFailed };
 
 /// Read versioned user settings, falling back to defaults for unreadable input.
 Settings LoadSettings(const std::filesystem::path& path);

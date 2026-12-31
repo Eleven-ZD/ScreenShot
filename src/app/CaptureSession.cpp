@@ -3,28 +3,93 @@
 #include "app/Settings.h"
 #include "io/ImageExport.h"
 #include "ui/PinContent.h"
+#include "ui/CaptureUiLayout.h"
+#include "ui/ContextMenu.h"
 
+#include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cwchar>
 #include <cwctype>
 #include <deque>
+#include <numbers>
+#include <utility>
 
 namespace screenshot {
 namespace {
 
 constexpr UINT_PTR ClipboardTimer = 17;
-constexpr unsigned Left = 1;
-constexpr unsigned Top = 2;
-constexpr unsigned Right = 4;
-constexpr unsigned Bottom = 8;
+
+/// Resolve the shortcuts shared by selection and editor modes.
+std::optional<EditorAction> CaptureShortcut(UINT key, bool shift) noexcept {
+    switch (key) {
+    case 'C': return EditorAction::Copy;
+    case 'S': return shift ? EditorAction::QuickSave : EditorAction::Save;
+    case 'O': if (shift) return EditorAction::Recognize; break;
+    case 'T': if (shift) return EditorAction::RecognizeCopy; break;
+    }
+    return {};
+}
+
+/// Map annotation tools to the active toolbar button.
+EditorAction ActiveTool(std::optional<AnnotationTool> tool) {
+    constexpr std::array actions{EditorAction::Rectangle, EditorAction::Ellipse, EditorAction::Arrow,
+        EditorAction::Pen, EditorAction::Highlighter, EditorAction::Text, EditorAction::Number, EditorAction::Mosaic};
+    return tool ? actions[static_cast<size_t>(*tool)] : EditorAction::Select;
+}
+
+/// Read the editable visual settings from an existing annotation.
+AnnotationParameters ParametersOf(const Annotation& mark) noexcept {
+    return {mark.color, mark.width, mark.mosaicBlock};
+}
+
+/// Find the topmost visible annotation at an image-space point.
+std::shared_ptr<const Annotation> HitAnnotation(const DocumentView& view, PointPx point) {
+    if (!view.crop.Contains(point) || (view.mask && !view.mask->Contains(point))) return {};
+    const auto hit = std::ranges::find_if(view.annotations.rbegin(), view.annotations.rend(), [&](const auto& item) {
+        const auto box = AnnotationBounds(*item);
+        return RectPx{box.left - 5, box.top - 5, box.right + 5, box.bottom + 5}.Contains(point);
+    });
+    return hit == view.annotations.rend() ? nullptr : *hit;
+}
 
 RectPx DragArea(PointPx first, PointPx last, RectPx bounds) {
     auto crop = MakeSelection(first, last);
     ++crop.right;
     ++crop.bottom;
     return Intersect(crop, bounds);
+}
+
+/// Detect full-display candidates before exposing them as automatic selections.
+bool CoversDisplay(std::span<const MonitorInfo> monitors, RectPx bounds) noexcept {
+    return std::ranges::any_of(monitors, [&](const MonitorInfo& monitor) {
+        return Intersect(bounds, monitor.bounds) == monitor.bounds;
+    });
+}
+
+/// Use a small movement threshold to distinguish a click from a region drag.
+bool IsSelectionClick(PointPx first, PointPx second) noexcept {
+    return std::abs(first.x - second.x) <= 2 && std::abs(first.y - second.y) <= 2;
+}
+
+/// Constrain new rectangles, ellipses and arrows while Shift is held.
+PointPx SnapAnnotationEnd(AnnotationTool tool, PointPx anchor, PointPx cursor) noexcept {
+    const PointPx delta{cursor.x - anchor.x, cursor.y - anchor.y};
+    if (tool == AnnotationTool::Rectangle || tool == AnnotationTool::Ellipse) {
+        const int side = std::max(std::abs(delta.x), std::abs(delta.y));
+        return {anchor.x + (delta.x < 0 ? -side : side), anchor.y + (delta.y < 0 ? -side : side)};
+    }
+    if (tool == AnnotationTool::Arrow) {
+        constexpr double step = std::numbers::pi / 12.0;
+        const double angle = std::round(std::atan2(delta.y, delta.x) / step) * step;
+        const double length = std::hypot(delta.x, delta.y);
+        return {anchor.x + static_cast<int>(std::lround(length * std::cos(angle))),
+                anchor.y + static_cast<int>(std::lround(length * std::sin(angle)))};
+    }
+    return cursor;
 }
 
 PointPx CursorPosition() {
@@ -39,27 +104,11 @@ RectPx MoveCrop(RectPx crop, PointPx delta, RectPx bounds) {
     return Offset(crop, x, y);
 }
 
-unsigned CropEdges(RectPx crop, PointPx point) {
-    constexpr int reach = 6;
-    const bool horizontal = point.x >= crop.left - reach && point.x <= crop.right + reach;
-    const bool vertical = point.y >= crop.top - reach && point.y <= crop.bottom + reach;
-    unsigned result{};
-    if (vertical) {
-        if (std::abs(point.x - crop.left) <= reach) result |= Left;
-        else if (std::abs(point.x - crop.right) <= reach) result |= Right;
-    }
-    if (horizontal) {
-        if (std::abs(point.y - crop.top) <= reach) result |= Top;
-        else if (std::abs(point.y - crop.bottom) <= reach) result |= Bottom;
-    }
-    return result;
-}
-
 RectPx ResizeCrop(RectPx crop, PointPx delta, RectPx bounds, unsigned edges) {
-    if (edges & Left) crop.left = std::clamp(crop.left + delta.x, bounds.left, crop.right - 1);
-    if (edges & Right) crop.right = std::clamp(crop.right + delta.x, crop.left + 1, bounds.right);
-    if (edges & Top) crop.top = std::clamp(crop.top + delta.y, bounds.top, crop.bottom - 1);
-    if (edges & Bottom) crop.bottom = std::clamp(crop.bottom + delta.y, crop.top + 1, bounds.bottom);
+    if (edges & ResizeLeft) crop.left = std::clamp(crop.left + delta.x, bounds.left, crop.right - 1);
+    if (edges & ResizeRight) crop.right = std::clamp(crop.right + delta.x, crop.left + 1, bounds.right);
+    if (edges & ResizeTop) crop.top = std::clamp(crop.top + delta.y, bounds.top, crop.bottom - 1);
+    if (edges & ResizeBottom) crop.bottom = std::clamp(crop.bottom + delta.y, crop.top + 1, bounds.bottom);
     return crop;
 }
 
@@ -170,9 +219,9 @@ private:
 
 CaptureSession::CaptureSession(HINSTANCE instance, HWND owner, bool measure, UiPost post,
                                std::function<void(const std::wstring&)> notice,
-                               std::function<std::filesystem::path()> saveDirectory)
+                               std::function<Settings()> settings)
     : instance_(instance), owner_(owner), measure_(measure), post_(std::move(post)),
-      notice_(std::move(notice)), saveDirectory_(std::move(saveDirectory)), io_(std::make_unique<IoWorker>()) {}
+      notice_(std::move(notice)), settings_(std::move(settings)), io_(std::make_unique<IoWorker>()) {}
 
 CaptureSession::~CaptureSession() {
     KillTimer(owner_, ClipboardTimer);
@@ -203,14 +252,32 @@ bool CaptureSession::AcceptsResult(uint64_t id) const noexcept {
 
 void CaptureSession::Start(CaptureCommand command, HWND activeWindow) {
     const auto started = CaptureClock();
-    if (state_ != State::Idle || busy_) {
+    if (!CanStart()) {
         return;
     }
+    preferences_ = settings_();
+    selection_.Reset(preferences_.selectionMode);
     topology_ = ReadDesktopTopology();
     if (topology_.monitors.empty()) {
         notice_(L"没有可截图的显示器。");
         return;
     }
+    std::optional<RectPx> repeat;
+    if (command == CaptureCommand::LastRegion) {
+        std::vector<std::pair<RectPx, UINT>> monitors;
+        for (const auto& monitor : topology_.monitors) monitors.emplace_back(monitor.bounds, monitor.dpi);
+        if (lastRegion_ && std::ranges::is_permutation(monitors, lastMonitorLayout_)) {
+            repeat = RestoreRegion(*lastRegion_, topology_.bounds);
+        }
+        if (!repeat) {
+            lastRegion_.reset();
+            lastMonitorLayout_.clear();
+            selection_.Reset(SelectionMode::Rectangle);
+            notice_(L"上次截图区域已不可用，请重新框选。");
+        }
+    }
+    copyOnConfirm_ = command == CaptureCommand::RegionCopy;
+    rememberRegion_ = command == CaptureCommand::Region || command == CaptureCommand::LastRegion || copyOnConfirm_;
     CaptureRequest request;
     PointPx origin{topology_.bounds.left, topology_.bounds.top};
     if (command == CaptureCommand::ActiveWindow) {
@@ -227,8 +294,8 @@ void CaptureSession::Start(CaptureCommand command, HWND activeWindow) {
     const auto id = ++sessionId_;
     state_ = State::Acquiring;
     timing_ = {started, 0, 0};
-    capture_.TakeSnapshot(id, std::move(request), [this, id, command, origin](Result<CaptureSnapshot> result) {
-        post_([this, id, command, origin, result = std::move(result)]() mutable {
+    capture_.TakeSnapshot(id, std::move(request), [this, id, command, origin, repeat](Result<CaptureSnapshot> result) {
+        post_([this, id, command, origin, repeat, result = std::move(result)]() mutable {
             if (!AcceptsResult(id)) {
                 return;
             }
@@ -239,7 +306,11 @@ void CaptureSession::Start(CaptureCommand command, HWND activeWindow) {
             }
             ImageSource source = std::make_shared<const CaptureSnapshot>(std::get<CaptureSnapshot>(std::move(result)));
             std::optional<DocumentView> initial;
-            if (command != CaptureCommand::Region) {
+            if (command == CaptureCommand::LastRegion) {
+                if (repeat && Intersect(*repeat, ImageBounds(source)) == *repeat) {
+                    initial.emplace(DocumentView{source, *repeat, {}});
+                }
+            } else if (command != CaptureCommand::Region && command != CaptureCommand::RegionCopy) {
                 initial.emplace(DocumentView{source, ImageBounds(source), {}});
             }
             ShowSource(std::move(source), origin, std::move(initial));
@@ -253,6 +324,7 @@ void CaptureSession::ShowSource(ImageSource source, PointPx screenOrigin, std::o
     origin_ = screenOrigin;
     viewScale_ = viewScale;
     const auto pointer = CursorPosition();
+    cursorScreen_ = pointer;
     cursor_ = ScreenToImage(pointer, origin_, viewScale_);
     const auto id = sessionId_;
     overlay_ = std::make_unique<SelectionOverlay>(instance_, graphics_,
@@ -270,20 +342,19 @@ void CaptureSession::ShowSource(ImageSource source, PointPx screenOrigin, std::o
     }
     toolbar_ = std::make_unique<AnnotationToolbar>(instance_, owner_, [this, id](EditorAction action) {
         post_([this, id, action] { if (AcceptsResult(id)) Edit(action); });
+    }, [this, id](EditorAction action, AnnotationParameters parameters) {
+        post_([this, id, action, parameters] {
+            if (AcceptsResult(id)) ApplyParameters(action, parameters);
+        });
     });
     state_ = State::Selecting;
     if (resume && document_) {
         crop_ = document_->Freeze().crop;
         state_ = State::Editing;
     } else if (initial) {
-        BeginEdit(initial->crop, initial->mask);
-        if (document_) {
-            for (const auto& shape : initial->annotations) {
-                document_->Add(*shape);
-            }
-        }
-    } else if (const auto candidate = FindSnapTarget(topology_.windows, pointer)) {
-        crop_ = Intersect(Offset(candidate->bounds, -origin_.x, -origin_.y), ImageBounds(source_));
+        BeginEdit(initial->crop, initial->mask, std::move(initial->annotations));
+    } else if (selection_.Mode() == SelectionMode::Rectangle) {
+        Snap(cursor_);
     }
     Refresh();
 }
@@ -303,6 +374,7 @@ void CaptureSession::OnPresented(uint64_t id, HRESULT result, int64_t timestamp)
     overlay_->EnableInput();
     if (document_) {
         RefreshToolbar();
+        Refresh();
     }
     timing_.firstPresent = timestamp;
     timing_.inputReady = CaptureClock();
@@ -332,8 +404,17 @@ void CaptureSession::Cancel() noexcept {
     topology_ = {};
     crop_ = {};
     selection_.Reset();
+    selectingGesture_ = false;
+    rememberRegion_ = false;
+    copyOnConfirm_ = false;
+    colorFormat_ = ColorValueFormat::Hex;
+    nudgingAnnotation_ = false;
+    nudgeStart_.reset();
+    nudgeKeys_ = 0;
+    editorStatus_.clear();
+    recognitionPending_ = false;
+    savedRevision_ = 0;
     hitRequest_.reset();
-    lastHitMs_ = 0;
     drag_ = Drag::None;
     tool_.reset();
     draft_.reset();
@@ -344,6 +425,8 @@ void CaptureSession::Cancel() noexcept {
 }
 
 void CaptureSession::OnTopologyChanged() {
+    lastRegion_.reset();
+    lastMonitorLayout_.clear();
     if (state_ != State::Idle) {
         Cancel();
         notice_(L"显示器配置已变化，请重新截图。");
@@ -353,53 +436,202 @@ void CaptureSession::OnTopologyChanged() {
     }
 }
 
+unsigned CaptureSession::HitCropEdges() const noexcept {
+    const auto monitor = std::ranges::find_if(topology_.monitors, [this](const MonitorInfo& item) {
+        return item.bounds.Contains(cursorScreen_);
+    });
+    const auto dpi = monitor == topology_.monitors.end() ? 96 : monitor->dpi;
+    const auto displayCrop = Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y);
+    return HitResizeEdges(displayCrop, cursorScreen_, dpi, 1.f);
+}
+
 void CaptureSession::Interact(const OverlayEvent& event) {
+    if (!busy_ && (event.kind == OverlayEventKind::Press || event.kind == OverlayEventKind::DoubleClick ||
+                   event.kind == OverlayEventKind::Move || event.kind == OverlayEventKind::Release)) {
+        cursorScreen_ = event.position;
+    }
     const auto point = ScreenToImage(event.position, origin_, viewScale_);
     switch (event.kind) {
-    case OverlayEventKind::Cancel:
-        if (!busy_) Cancel();
+    case OverlayEventKind::ContextMenu:
+        if (busy_) break;
+        if (!document_) {
+            if (!event.keyboard) Key(VK_ESCAPE);
+        } else if (drag_ != Drag::None) {
+            CancelDrag();
+            if (GetCapture() == event.window) ReleaseCapture();
+        } else {
+            ShowEditMenu(event, point);
+        }
         break;
     case OverlayEventKind::Key:
-        Key(event.key);
+        if (event.key == VK_SHIFT && !busy_ && drag_ == Drag::Shape) Move(cursor_, event.shift);
+        else Key(event.key, event.control, event.shift, event.alt);
         break;
+    case OverlayEventKind::KeyUp:
+        if (event.key == VK_SHIFT && !busy_ && drag_ == Drag::Shape) {
+            Move(cursor_, event.shift);
+        } else if (event.key == VK_SHIFT && !event.shift && !busy_ && !document_ && preferences_.showMagnifier &&
+                   selection_.Mode() == SelectionMode::Rectangle) {
+            colorFormat_ = colorFormat_ == ColorValueFormat::Hex ? ColorValueFormat::Rgb : ColorValueFormat::Hex;
+            Refresh();
+        } else if (event.key >= VK_LEFT && event.key <= VK_DOWN) {
+            nudgeKeys_ &= ~(1u << (event.key - VK_LEFT));
+            if (!nudgeKeys_) CommitNudge();
+        }
+        break;
+    case OverlayEventKind::LostFocus:
+        CommitNudge();
+        break;
+    case OverlayEventKind::Activated:
+        if (!busy_ && toolbar_) toolbar_->KeepAbove(overlay_->Windows());
+        break;
+    case OverlayEventKind::DoubleClick:
+        if (!busy_ && !event.space && EditTextAt(point)) break;
+        [[fallthrough]];
     case OverlayEventKind::Press:
-        if (!busy_) Press(point, event.position);
+        if (!busy_) Press(point, event.position, event.space);
         break;
     case OverlayEventKind::Move:
-        if (!busy_) Move(point);
+        if (!busy_) Move(point, event.shift);
         break;
     case OverlayEventKind::Release:
-        if (!busy_) Release(point);
+        if (!busy_) Release(point, event.shift);
         break;
     case OverlayEventKind::LostCapture:
-        if (drag_ != Drag::None) {
-            drag_ = Drag::None;
-            draft_.reset();
-            beforeDrag_.reset();
-            if (document_) crop_ = document_->Freeze().crop;
-            Refresh();
+        if (drag_ != Drag::None) CancelDrag();
+        else if (selectingGesture_) {
+            selectingGesture_ = false;
+            if (selection_.CancelStroke()) Refresh();
         }
         break;
     }
 }
 
-void CaptureSession::Press(PointPx point, PointPx screen) {
+void CaptureSession::CancelDrag() {
+    drag_ = Drag::None;
+    draft_.reset();
+    beforeDrag_.reset();
+    if (document_) crop_ = document_->Freeze().crop;
+    else crop_ = startingCrop_;
+    Refresh();
+}
+
+/// Confirm when the current version would be lost.
+bool CaptureSession::ConfirmDiscard(const wchar_t* message) {
+    if (!document_ || document_->Revision() == savedRevision_) return true;
+    const auto expected = sessionId_;
+    const HWND active = GetForegroundWindow();
+    const HWND parent = GetWindowThreadProcessId(active, nullptr) == GetCurrentThreadId() ? active : owner_;
+    busy_ = true;
+    const auto choice = MessageBoxW(parent, message, L"截图工具", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+    if (!AcceptsResult(expected)) return false;
+    busy_ = false;
+    if (choice != IDYES) FocusEditor();
+    return choice == IDYES;
+}
+
+void CaptureSession::CloseEditor() {
+    if (ConfirmDiscard(L"当前截图有未保存的修改。放弃并关闭？")) Cancel();
+}
+
+void CaptureSession::ShowEditMenu(const OverlayEvent& event, PointPx imagePoint) {
+    if (!toolbar_ || toolbar_->TextOpen()) return;
+    CommitNudge();
+    auto anchor = event.position;
+    if (event.keyboard) {
+        const auto rect = Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y);
+        anchor = {rect.left + rect.Width() / 2, rect.top + rect.Height() / 2};
+        const auto monitor = MonitorFromWindow(event.window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) {
+            anchor.x = std::clamp(anchor.x, static_cast<int>(info.rcWork.left), static_cast<int>(info.rcWork.right - 1));
+            anchor.y = std::clamp(anchor.y, static_cast<int>(info.rcWork.top), static_cast<int>(info.rcWork.bottom - 1));
+        }
+    } else {
+        cursorScreen_ = event.position;
+        cursor_ = imagePoint;
+        const auto previous = selected_;
+        const auto previousTool = tool_;
+        if (const auto shape = HitAnnotation(document_->Freeze(), imagePoint)) {
+            selected_ = shape->id;
+            tool_.reset();
+        } else {
+            selected_.reset();
+        }
+        if (selected_ != previous || tool_ != previousTool) RefreshToolbar();
+        Refresh();
+    }
+    const auto selected = SelectedAnnotation();
+    const auto id = [](EditorAction action) { return static_cast<UINT>(action) + 1; };
+    std::vector<ContextMenuItem> items{
+        {id(EditorAction::Copy), preferences_.keepEditingAfterOutput ? L"复制并继续编辑" : L"复制并结束截图", L"Ctrl+C / Enter"},
+        {id(EditorAction::Save), L"另存为", L"Ctrl+S"},
+        {id(EditorAction::QuickSave), L"快速保存", L"Ctrl+Shift+S"},
+        {id(EditorAction::Pin), editingPin_.expired() ? L"贴图" : L"应用到贴图"},
+        {},
+        {id(EditorAction::Undo), L"撤销", L"Ctrl+Z", document_->CanUndo()},
+        {id(EditorAction::Redo), L"重做", L"Ctrl+Shift+Z", document_->CanRedo()},
+        {id(EditorAction::DuplicateAnnotation), L"复制标注", L"Ctrl+D", selected != nullptr},
+        {id(EditorAction::EditAnnotationText), L"编辑文字…", L"F2", selected && selected->tool == AnnotationTool::Text},
+        {id(EditorAction::DeleteAnnotation), L"删除标注", L"Delete", selected != nullptr}
+    };
+    if (editingPin_.expired()) {
+        items.emplace_back();
+        items.emplace_back(id(EditorAction::Record), L"开始录屏（默认音源）");
+        items.emplace_back(id(EditorAction::RecordWithAudio), L"选择音源并录屏…");
+    } else {
+        items.insert(items.begin() + 4, {id(EditorAction::NewPin), L"另存为新贴图"});
+    }
+    if (recognitionPending_) items.emplace_back(id(EditorAction::CancelRecognition), L"取消识别");
+    items.emplace_back();
+    items.emplace_back(id(EditorAction::Close), L"关闭截图");
+    const auto expected = sessionId_;
+    busy_ = true;
+    const auto command = ShowContextMenu(event.window, anchor, items);
+    if (!AcceptsResult(expected)) return;
+    busy_ = false;
+    if (command) Edit(static_cast<EditorAction>(command - 1));
+    else FocusEditor();
+}
+
+/// Start the gesture picked by the current tool and the pointer's modifier state.
+void CaptureSession::Press(PointPx point, PointPx screen, bool moveSelection) {
+    CommitNudge();
     if (toolbar_->TextOpen()) {
         return;
     }
+    if (!recognitionPending_) editorStatus_.clear();
     anchor_ = cursor_ = point;
     startingCrop_ = crop_;
     if (!document_) {
         if (selection_.Mode() != SelectionMode::Rectangle) {
+            selectingGesture_ = true;
             selection_.Press(point);
             return;
         }
         drag_ = Drag::NewSelection;
         return;
     }
-    if (tool_ && crop_.Contains(point)) {
+    const auto* mask = document_->Mask();
+    const bool inside = crop_.Contains(point) && (!mask || mask->Contains(point));
+    edges_ = !mask && !tool_ ? HitCropEdges() : 0;
+    if (moveSelection && !mask && inside) {
+        drag_ = Drag::MoveCrop;
+        Refresh();
+        return;
+    }
+    if (!inside && !edges_) {
+        drag_ = Drag::Outside;
+        Refresh();
+        return;
+    }
+    if (tool_ && inside) {
         Annotation shape;
         shape.tool = *tool_;
+        const auto& parameters = toolParameters_[static_cast<size_t>(*tool_)];
+        shape.color = parameters.color;
+        shape.width = parameters.width;
+        shape.mosaicBlock = parameters.mosaicBlock;
         shape.points = {point};
         selected_.reset();
         if (shape.tool == AnnotationTool::Number) {
@@ -412,37 +644,34 @@ void CaptureSession::Press(PointPx point, PointPx screen) {
                     document_->Add(std::move(shape));
                     Refresh();
                 }
-                if (overlay_) overlay_->Focus();
+                FocusEditor();
             });
         } else {
             draft_ = std::move(shape);
             drag_ = Drag::Shape;
+            Refresh();
         }
         return;
     }
 
     const auto view = document_->Freeze();
+    const auto previous = selected_;
     selected_.reset();
-    const auto selected = std::ranges::find_if(view.annotations.rbegin(), view.annotations.rend(),
-        [&](const auto& shape) {
-            const auto box = AnnotationBounds(*shape);
-            return RectPx{box.left - 5, box.top - 5, box.right + 5, box.bottom + 5}.Contains(point);
-        });
-    edges_ = CropEdges(crop_, point);
     if (edges_) {
         drag_ = Drag::ResizeCrop;
-    } else if (crop_.Contains(point) && selected != view.annotations.rend()) {
-        selected_ = (*selected)->id;
-        beforeDrag_ = **selected;
+    } else if (const auto selected = tool_ ? nullptr : HitAnnotation(view, point)) {
+        selected_ = selected->id;
+        beforeDrag_ = *selected;
         draft_ = *beforeDrag_;
         drag_ = Drag::MoveAnnotation;
     } else if (crop_.Contains(point) && !view.mask) {
         drag_ = Drag::MoveCrop;
     }
+    if (previous != selected_) RefreshToolbar();
     Refresh();
 }
 
-void CaptureSession::Move(PointPx point) {
+void CaptureSession::Move(PointPx point, bool constrainShape) {
     cursor_ = point;
     if (!document_ && selection_.Mode() != SelectionMode::Rectangle) {
         selection_.Move(point);
@@ -450,7 +679,8 @@ void CaptureSession::Move(PointPx point) {
         return;
     }
     const PointPx delta{point.x - anchor_.x, point.y - anchor_.y};
-    const RectPx bounds = ImageBounds(source_);
+    const auto* mask = document_ ? document_->Mask() : nullptr;
+    const RectPx bounds = mask ? mask->Bounds() : ImageBounds(source_);
     switch (drag_) {
     case Drag::NewSelection:
         crop_ = DragArea(anchor_, point, bounds);
@@ -467,12 +697,15 @@ void CaptureSession::Move(PointPx point) {
                 draft_->points.push_back(point);
             }
         } else if (draft_) {
-            draft_->points = {anchor_, point};
+            const auto end = constrainShape ? SnapAnnotationEnd(draft_->tool, anchor_, point) : point;
+            draft_->points = {anchor_, end};
         }
         break;
     case Drag::MoveAnnotation:
         draft_ = beforeDrag_;
         MoveAnnotation(*draft_, delta);
+        break;
+    case Drag::Outside:
         break;
     case Drag::None:
         if (!document_) {
@@ -483,15 +716,26 @@ void CaptureSession::Move(PointPx point) {
     Refresh();
 }
 
-void CaptureSession::Snap(PointPx point) {
-    const PointPx screen{point.x + origin_.x, point.y + origin_.y};
+/// Exclude windows that cover a complete display from automatic selection.
+std::optional<WindowCandidate> CaptureSession::SelectionWindow(PointPx screen) const noexcept {
+    if (!std::holds_alternative<std::shared_ptr<const CaptureSnapshot>>(source_)) return {};
     const auto window = FindSnapTarget(topology_.windows, screen);
+    if (window && CoversDisplay(topology_.monitors, window->bounds)) return {};
+    return window;
+}
+
+void CaptureSession::Snap(PointPx point) {
+    if (!preferences_.snapToWindows) {
+        crop_ = {};
+        return;
+    }
+    const PointPx screen{point.x + origin_.x, point.y + origin_.y};
+    const auto window = SelectionWindow(screen);
+    if (window && hitRequest_ && hitRequest_->pointer == screen &&
+        hitRequest_->window.handle == window->handle) return;
     crop_ = window ? Intersect(Offset(window->bounds, -origin_.x, -origin_.y), ImageBounds(source_)) : RectPx{};
-    if (hitRequest_ && hitRequest_->pointer == screen) return;
     hitRequest_.reset();
-    const auto now = static_cast<int64_t>(GetTickCount64());
-    if (!window || now - lastHitMs_ < 35) return;
-    lastHitMs_ = now;
+    if (!window) return;
     hitRequest_ = ElementHitRequest{sessionId_, ++hitSequence_, *window, screen};
     if (!elementHit_) elementHit_ = std::make_unique<ElementHitTest>();
     elementHit_->Request(*hitRequest_, [this](ElementHitResult result) {
@@ -499,15 +743,23 @@ void CaptureSession::Snap(PointPx point) {
             if (!AcceptsResult(result.request.session) || document_ || drag_ != Drag::None ||
                 selection_.Mode() != SelectionMode::Rectangle || !hitRequest_ ||
                 !AcceptElementHit(*hitRequest_, result) || !result.bounds) return;
+            if (CoversDisplay(topology_.monitors, *result.bounds)) return;
             crop_ = Intersect(Offset(*result.bounds, -origin_.x, -origin_.y), ImageBounds(source_));
             Refresh();
         });
     });
 }
 
-void CaptureSession::Release(PointPx point) {
+void CaptureSession::Release(PointPx point, bool constrainShape) {
     if (!document_ && selection_.Mode() != SelectionMode::Rectangle) {
-        const auto window = FindSnapTarget(topology_.windows, {point.x + origin_.x, point.y + origin_.y});
+        if (!selectingGesture_) return;
+        selectingGesture_ = false;
+        const auto window = SelectionWindow({point.x + origin_.x, point.y + origin_.y});
+        if (selection_.Mode() == SelectionMode::MultiWindow && !window && IsSelectionClick(anchor_, point)) {
+            Cancel();
+            return;
+        }
+        // A freeform click adds a vertex, even over desktop space.
         selection_.Release(point, window ? Offset(window->bounds, -origin_.x, -origin_.y) : RectPx{});
         Refresh();
         return;
@@ -517,16 +769,25 @@ void CaptureSession::Release(PointPx point) {
         return;
     }
     const auto candidate = startingCrop_;
-    Move(point);
+    Move(point, constrainShape);
     drag_ = Drag::None;
     if (current == Drag::NewSelection) {
-        if (std::abs(point.x - anchor_.x) <= 2 && std::abs(point.y - anchor_.y) <= 2) {
-            if (candidate.Contains(point)) crop_ = candidate;
+        if (IsSelectionClick(anchor_, point)) {
+            if (!candidate.Contains(point)) {
+                Cancel();
+                return;
+            }
+            crop_ = candidate;
         }
-        BeginEdit(crop_);
+        ConfirmRegion(crop_);
+    } else if (current == Drag::Outside) {
+        if (IsSelectionClick(anchor_, point)) {
+            CloseEditor();
+            return;
+        }
     } else if ((current == Drag::MoveCrop || current == Drag::ResizeCrop) && document_) {
         document_->SetCrop(crop_);
-        RefreshToolbar();
+        crop_ = document_->Freeze().crop;
     } else if (draft_ && current == Drag::Shape && crop_.Contains(anchor_)) {
         document_->Add(std::move(*draft_));
     } else if (draft_ && selected_ && current == Drag::MoveAnnotation && anchor_ != point) {
@@ -537,30 +798,164 @@ void CaptureSession::Release(PointPx point) {
     Refresh();
 }
 
-void CaptureSession::BeginEdit(RectPx crop, std::shared_ptr<const SelectionMask> mask) {
+void CaptureSession::BeginEdit(RectPx crop, std::shared_ptr<const SelectionMask> mask,
+                               std::vector<std::shared_ptr<const Annotation>> initial) {
     if (!FitsImageLimits(crop)) {
         notice_(L"选区为空或过大，请重新框选。");
         return;
     }
-    document_ = std::make_unique<AnnotationDocument>(source_, crop, std::move(mask));
+    document_ = std::make_unique<AnnotationDocument>(source_, crop, std::move(mask), std::move(initial));
+    savedRevision_ = document_->Revision();
+    editorStatus_.clear();
     crop_ = crop;
     state_ = State::Editing;
-    if (timing_.inputReady) {
+    if (timing_.inputReady && !copyOnConfirm_) {
         RefreshToolbar();
     }
 }
 
+/// Confirm the selection and run the requested action or show the configured after-capture menu.
+void CaptureSession::ConfirmRegion(RectPx crop, std::shared_ptr<const SelectionMask> mask,
+                                   std::optional<EditorAction> action) {
+    if (action && *action != EditorAction::Copy) copyOnConfirm_ = false;
+    BeginEdit(crop, std::move(mask));
+    Refresh();
+    if (!document_) return;
+    if (action) Edit(*action);
+    else if (copyOnConfirm_) Edit(EditorAction::Copy);
+    else if (preferences_.afterCapture == AfterCaptureMode::ChooseAction) ShowAfterCaptureMenu();
+}
+
+/// Run an output through the same editor command path used by the toolbar.
+void CaptureSession::ShowAfterCaptureMenu() {
+    if (!toolbar_) return;
+    const ContextMenuItem items[]{
+        {1, L"复制"}, {2, L"另存为…"}, {3, L"快速保存"}, {4, L"贴图"}, {}, {5, L"继续编辑"}
+    };
+    constexpr EditorAction outputs[]{EditorAction::Copy, EditorAction::Save, EditorAction::QuickSave, EditorAction::Pin};
+    const auto bounds = toolbar_->ScreenBounds();
+    const auto cursor = CursorPosition();
+    const auto foreground = GetForegroundWindow();
+    const auto parent = GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId() ? foreground : owner_;
+    busy_ = true;
+    const auto expected = sessionId_;
+    const auto anchor = bounds ? PointPx{bounds->right, bounds->bottom} : cursor;
+    const auto command = ShowContextMenu(parent, anchor, items, {TPM_RIGHTALIGN | TPM_VERTICAL, bounds});
+    if (!AcceptsResult(expected)) return;
+    busy_ = false;
+    if (command >= 1 && command <= std::size(outputs)) Edit(outputs[command - 1]);
+    else FocusEditor();
+}
+
+/// Return to region selection using the current desktop snapshot.
+void CaptureSession::Reselect() {
+    if (!editingPin_.expired() || !ConfirmDiscard(L"重新框选会放弃当前未保存的修改。继续？")) return;
+    CancelRecognition();
+    toolbar_->Close();
+    document_.reset();
+    draft_.reset();
+    beforeDrag_.reset();
+    tool_.reset();
+    selected_.reset();
+    const bool desktopSource = std::holds_alternative<std::shared_ptr<const CaptureSnapshot>>(source_);
+    selection_.Reset(desktopSource ? selection_.Mode() : SelectionMode::Rectangle);
+    hitRequest_.reset();
+    crop_ = {};
+    drag_ = Drag::None;
+    edges_ = 0;
+    savedRevision_ = 0;
+    rememberRegion_ = true;
+    editorStatus_.clear();
+    state_ = State::Selecting;
+    FocusEditor();
+    Refresh();
+}
+
+/// Restore input after a menu or dialog and correct the toolbar's window order.
+void CaptureSession::FocusEditor() {
+    if (!overlay_ || busy_ || (toolbar_ && toolbar_->TextOpen())) return;
+    overlay_->Focus();
+    if (toolbar_) toolbar_->KeepAbove(overlay_->Windows());
+}
+
+/// Look up the current version of the selected mark.
+std::shared_ptr<const Annotation> CaptureSession::SelectedAnnotation() const {
+    return document_ && selected_ ? document_->Find(*selected_) : nullptr;
+}
+
 void CaptureSession::RefreshToolbar() {
     if (toolbar_ && document_) {
-        toolbar_->Show(Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y), !editingPin_.expired());
+        toolbar_->SetActive(ActiveTool(tool_));
+        if (tool_) {
+            toolbar_->SetParameters(ActiveTool(tool_), toolParameters_[static_cast<size_t>(*tool_)]);
+        } else if (const auto selected = SelectedAnnotation()) {
+            toolbar_->SetParameters(ActiveTool(selected->tool), ParametersOf(*selected));
+        } else {
+            toolbar_->SetParameters(EditorAction::Select);
+        }
+        toolbar_->Show(Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y),
+                       !editingPin_.expired(), preferences_.keepEditingAfterOutput);
+        toolbar_->KeepAbove(overlay_->Windows());
     }
+}
+
+/// Choose the cursor for the gesture or the part of the selection under the pointer.
+LPCWSTR CaptureSession::CursorShape(bool inside, unsigned edges) const noexcept {
+    if (busy_) return IDC_WAIT;
+    if (!document_) return IDC_CROSS;
+    if (edges) {
+        const bool horizontal = (edges & (ResizeLeft | ResizeRight)) != 0;
+        const bool vertical = (edges & (ResizeTop | ResizeBottom)) != 0;
+        if (!vertical) return IDC_SIZEWE;
+        if (!horizontal) return IDC_SIZENS;
+        const bool backslash = ((edges & ResizeLeft) != 0) == ((edges & ResizeTop) != 0);
+        return backslash ? IDC_SIZENWSE : IDC_SIZENESW;
+    }
+    if (drag_ == Drag::MoveCrop || drag_ == Drag::MoveAnnotation) return IDC_SIZEALL;
+    if (drag_ == Drag::Shape) return IDC_CROSS;
+    if (!inside) return IDC_ARROW;
+    if (tool_) return *tool_ == AnnotationTool::Text ? IDC_IBEAM : IDC_CROSS;
+    return document_->Mask() ? IDC_ARROW : IDC_SIZEALL;
 }
 
 void CaptureSession::Refresh() {
     if (!overlay_) {
         return;
     }
-    OverlayViewState state{source_, origin_, viewScale_, crop_, cursor_, std::nullopt, std::nullopt, !document_};
+    OverlayViewState state{};
+    state.source = source_;
+    state.screenOrigin = origin_;
+    state.viewScale = viewScale_;
+    state.selection = crop_;
+    state.cursor = cursor_;
+    state.cursorScreen = cursorScreen_;
+    state.magnifier = preferences_.showMagnifier && !document_;
+    state.colorFormat = colorFormat_;
+    state.showHints = preferences_.showHints;
+    state.status = editorStatus_;
+    if (state.status.empty() && preferences_.showHints) {
+        if (copyOnConfirm_ && !document_) {
+            state.status = selection_.Mode() == SelectionMode::Rectangle
+                ? L"截图并复制 · 框选区域或点击高亮窗口" : L"截图并复制 · 完成选区后按 Enter";
+        } else if (drag_ == Drag::MoveCrop || drag_ == Drag::ResizeCrop) {
+            state.status = drag_ == Drag::MoveCrop ? L"正在移动选区 · Esc 取消" : L"正在调整选区 · Esc 取消";
+        } else if (document_ && tool_) {
+            state.status = *tool_ == AnnotationTool::Text ? L"点击添加文字 · Esc 返回选区工具"
+                : *tool_ == AnnotationTool::Number ? L"点击添加序号 · Ctrl+Z 撤销 · Esc 返回选区工具"
+                : L"按住左键标注 · Ctrl+Z 撤销 · Esc 返回选区工具";
+            if (*tool_ == AnnotationTool::Rectangle || *tool_ == AnnotationTool::Ellipse || *tool_ == AnnotationTool::Arrow) {
+                state.status += L" · Shift 对齐";
+            }
+            if (!document_->Mask()) state.status += L" · 空格+拖动选区";
+        }
+    }
+    if (toolbar_) {
+        toolbar_->SetHistoryAvailability(document_ && document_->CanUndo(), document_ && document_->CanRedo());
+        toolbar_->SetRecognitionPending(recognitionPending_);
+        if (document_) toolbar_->FollowSelection(Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y));
+        state.toolbarScreen = toolbar_->ScreenBounds();
+        state.auxiliaryToolbarScreens = toolbar_->AuxiliaryBounds();
+    }
     if (!document_) {
         state.mode = selection_.Mode();
         if (state.mode != SelectionMode::Rectangle) {
@@ -572,80 +967,221 @@ void CaptureSession::Refresh() {
     if (document_) {
         state.document = document_->Freeze();
         state.document->crop = crop_;
+        const bool rectangular = !state.document->mask;
+        state.showHandles = rectangular && !tool_;
+        state.magnifier = preferences_.showMagnifier && rectangular && drag_ == Drag::ResizeCrop;
+        if (state.showHandles) {
+            if (drag_ == Drag::ResizeCrop) state.hotEdges = edges_;
+            else if (drag_ == Drag::None) state.hotEdges = HitCropEdges();
+        }
         if (draft_) {
+            const auto preview = std::make_shared<const Annotation>(*draft_);
             if (draft_->id) {
-                std::erase_if(state.document->annotations, [&](const auto& item) { return item->id == draft_->id; });
+                const auto current = std::ranges::find_if(state.document->annotations,
+                    [&](const auto& item) { return item->id == draft_->id; });
+                if (current != state.document->annotations.end()) *current = preview;
+            } else {
+                state.document->annotations.push_back(preview);
             }
-            state.document->annotations.push_back(std::make_shared<const Annotation>(*draft_));
         }
         if (selected_) {
             for (const auto& item : state.document->annotations) {
                 if (item->id == *selected_) {
                     state.selectedAnnotation = AnnotationBounds(*item);
+                    if (state.status.empty() && preferences_.showHints) {
+                        state.status = item->tool == AnnotationTool::Text
+                            ? L"双击或 F2 编辑文字 · 方向键移动 · Ctrl+D 复制"
+                            : L"方向键移动 · Ctrl+D 复制 · Delete 删除";
+                    }
                     break;
                 }
             }
         }
     }
+    if (state.status.empty() && preferences_.showHints && document_ && !tool_ && !state.document->mask && !selected_) {
+        state.status = L"方向键移动 · Shift+方向键缩放 · Ctrl 加快";
+    }
+    const auto* mask = document_ ? document_->Mask() : nullptr;
+    const bool inside = crop_.Contains(cursor_) && (!mask || mask->Contains(cursor_));
+    const bool movableMark = !busy_ && drag_ == Drag::None && !tool_ && inside && mask &&
+        state.document && HitAnnotation(*state.document, cursor_);
+    overlay_->SetPointer(movableMark ? IDC_SIZEALL : CursorShape(inside, state.hotEdges));
+    if (!state.selection.Empty()) {
+        const auto screen = Offset(ScaleBounds(state.selection, viewScale_), origin_.x, origin_.y);
+        const RECT rect{screen.left, screen.top, screen.right, screen.bottom};
+        state.infoMonitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    }
     overlay_->Present(std::move(state));
 }
 
-void CaptureSession::Key(UINT key) {
-    if (key == VK_ESCAPE && !busy_) {
-        if (drag_ != Drag::None) {
-            drag_ = Drag::None;
-            draft_.reset();
-            beforeDrag_.reset();
-            if (document_) crop_ = document_->Freeze().crop;
-            Refresh();
-        } else {
-            Cancel();
+/// Move the crosshair before capture or preview a keyboard adjustment in the editor.
+bool CaptureSession::Nudge(UINT key, bool control, bool shift) {
+    if (key < VK_LEFT || key > VK_DOWN) return false;
+    if (document_ && (tool_ || drag_ != Drag::None)) return false;
+    if (!document_ && selection_.Mode() != SelectionMode::Rectangle) return false;
+    const auto selected = SelectedAnnotation();
+    const int step = control || (selected && shift) ? 10 : 1;
+    const PointPx delta{key == VK_LEFT ? -step : key == VK_RIGHT ? step : 0,
+                        key == VK_UP ? -step : key == VK_DOWN ? step : 0};
+    if (!document_) {
+        const auto current = CursorPosition();
+        if (SetCursorPos(current.x + delta.x, current.y + delta.y)) {
+            const auto moved = CursorPosition();
+            if (moved != cursorScreen_) {
+                cursorScreen_ = moved;
+                Move(ScreenToImage(moved, origin_, viewScale_));
+            }
         }
+        return true;
+    }
+    if (!selected && document_->Mask()) return false;
+    if (selected) {
+        const auto& mark = nudgingAnnotation_ ? *draft_ : *selected;
+        const auto offset = ConstrainAnnotationOffset(AnnotationBounds(mark), crop_, delta);
+        if (offset != PointPx{}) {
+            if (!nudgingAnnotation_) draft_ = *selected;
+            nudgingAnnotation_ = true;
+            nudgeKeys_ |= 1u << (key - VK_LEFT);
+            MoveAnnotation(*draft_, offset);
+            Refresh();
+        }
+        return true;
+    }
+    const auto updated = NudgeCrop(crop_, delta, ImageBounds(source_), shift);
+    if (updated != crop_) {
+        if (!nudgeStart_) nudgeStart_ = crop_;
+        nudgeKeys_ |= 1u << (key - VK_LEFT);
+        crop_ = updated;
+        Refresh();
+    }
+    return true;
+}
+
+void CaptureSession::CommitNudge() {
+    if (nudgingAnnotation_) {
+        const auto original = SelectedAnnotation();
+        if (original && draft_->points != original->points) document_->Replace(original->id, std::move(*draft_));
+        draft_.reset();
+        nudgingAnnotation_ = false;
+        nudgeKeys_ = 0;
+        Refresh();
+    } else if (nudgeStart_) {
+        nudgeStart_.reset();
+        nudgeKeys_ = 0;
+        document_->SetCrop(crop_);
+        Refresh();
+    }
+}
+
+void CaptureSession::Key(UINT key, bool control, bool shift, bool alt) {
+    if (toolbar_ && toolbar_->TextOpen()) return;
+    if (key == VK_ESCAPE && !busy_) {
+        if (nudgingAnnotation_) {
+            draft_.reset();
+            nudgingAnnotation_ = false;
+            nudgeKeys_ = 0;
+            Refresh();
+        } else if (nudgeStart_) {
+            crop_ = *nudgeStart_;
+            nudgeStart_.reset();
+            nudgeKeys_ = 0;
+            Refresh();
+        } else if (drag_ != Drag::None) {
+            CancelDrag();
+            if (GetCapture()) ReleaseCapture();
+        } else if (selectingGesture_) {
+            selectingGesture_ = false;
+            selection_.CancelStroke();
+            if (GetCapture()) ReleaseCapture();
+            Refresh();
+        } else if (recognitionPending_) CancelRecognition();
+        else if (tool_) Edit(EditorAction::Select);
+        else if (selected_) {
+            selected_.reset();
+            RefreshToolbar();
+            Refresh();
+        } else CloseEditor();
         return;
     }
     if (busy_) {
         return;
     }
-    const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (alt) return;
+    if (Nudge(key, control, shift)) return;
+    CommitNudge();
+    const auto shortcut = control ? CaptureShortcut(key, shift) : std::nullopt;
     if (!document_) {
-        if (key == VK_TAB && drag_ == Drag::None) {
-            selection_.Cycle();
-            hitRequest_.reset();
+        if (!control && key == 'Z' && selection_.Mode() == SelectionMode::Rectangle) {
+            preferences_.showMagnifier = !preferences_.showMagnifier;
+            if (preferences_.showHints) editorStatus_ = preferences_.showMagnifier ? L"已开启放大镜" : L"已关闭放大镜";
             Refresh();
             return;
         }
-        if (selection_.Mode() != SelectionMode::Rectangle) {
-            if (key == VK_RETURN) {
-                if (auto mask = selection_.Mask(ImageBounds(source_))) {
-                    const auto bounds = mask->Bounds();
-                    BeginEdit(bounds, std::move(mask));
-                    Refresh();
-                }
+        if (control && !shift && key == 'Z' && selection_.Mode() != SelectionMode::Rectangle) {
+            if (selection_.Undo()) {
+                selectingGesture_ = false;
+                if (GetCapture()) ReleaseCapture();
+                Refresh();
             }
             return;
         }
-        if (key == 'C') CopyColor(cursor_);
-        if (key == VK_RETURN && !crop_.Empty()) {
-            BeginEdit(crop_);
+        if (key == VK_TAB && drag_ == Drag::None && !selectingGesture_) {
+            selection_.Cycle();
+            hitRequest_.reset();
+            if (selection_.Mode() == SelectionMode::Rectangle) Snap(cursor_);
             Refresh();
+            return;
+        }
+        if ((shortcut || key == VK_RETURN) && drag_ == Drag::None && !selectingGesture_) {
+            if (selection_.Mode() == SelectionMode::Rectangle) {
+                if (!crop_.Empty()) ConfirmRegion(crop_, {}, shortcut);
+            } else if (auto mask = selection_.Mask(ImageBounds(source_))) {
+                const auto bounds = mask->Bounds();
+                ConfirmRegion(bounds, std::move(mask), shortcut);
+            }
+        } else if (!control && key == 'C' && selection_.Mode() == SelectionMode::Rectangle) {
+            CopyColor(cursor_);
         }
         return;
     }
-    if (key == VK_DELETE && selected_) {
-        document_->Remove(*selected_);
-        selected_.reset();
-        Refresh();
+    if (shortcut) {
+        Edit(*shortcut);
+        return;
     }
-    if (key == VK_RETURN || (control && key == 'C')) Edit(EditorAction::Copy);
-    if (control && key == 'S') Edit(EditorAction::Save);
-    if (control && key == 'Z') Edit(EditorAction::Undo);
+    if (!control) {
+        switch (key) {
+        case 'V': Edit(EditorAction::Select); return;
+        case 'R': Edit(EditorAction::Rectangle); return;
+        case 'E': Edit(EditorAction::Ellipse); return;
+        case 'A': Edit(EditorAction::Arrow); return;
+        case 'P': Edit(EditorAction::Pen); return;
+        case 'H': Edit(EditorAction::Highlighter); return;
+        case 'T': Edit(EditorAction::Text); return;
+        case 'N': Edit(EditorAction::Number); return;
+        case 'M': Edit(EditorAction::Mosaic); return;
+        case VK_F2: Edit(EditorAction::EditAnnotationText); return;
+        default: break;
+        }
+    }
+    if (key == VK_DELETE && selected_) Edit(EditorAction::DeleteAnnotation);
+    if (key == VK_RETURN) Edit(EditorAction::Copy);
+    if (control && key == 'D') Edit(EditorAction::DuplicateAnnotation);
+    if (control && key == 'Z') Edit(shift ? EditorAction::Redo : EditorAction::Undo);
     if (control && key == 'Y') Edit(EditorAction::Redo);
 }
 
 void CaptureSession::Edit(EditorAction action) {
-    if (!document_ || busy_) {
+    if (!document_ || busy_ || (toolbar_ && toolbar_->TextOpen())) return;
+    if (drag_ != Drag::None) {
+        if (action == EditorAction::Undo) {
+            CancelDrag();
+            if (GetCapture()) ReleaseCapture();
+        }
         return;
     }
+    CommitNudge();
+    const auto previousTool = tool_;
+    if (!recognitionPending_) editorStatus_.clear();
     switch (action) {
     case EditorAction::Select: tool_.reset(); break;
     case EditorAction::Rectangle: tool_ = AnnotationTool::Rectangle; break;
@@ -657,75 +1193,218 @@ void CaptureSession::Edit(EditorAction action) {
     case EditorAction::Number: tool_ = AnnotationTool::Number; break;
     case EditorAction::Mosaic: tool_ = AnnotationTool::Mosaic; break;
     case EditorAction::Undo:
-    case EditorAction::Redo:
-        if (action == EditorAction::Undo) document_->Undo();
-        else document_->Redo();
-        selected_.reset();
+    case EditorAction::Redo: {
+        if (!(action == EditorAction::Undo ? document_->Undo() : document_->Redo())) break;
+        const bool hadSelection = selected_.has_value();
+        if (selected_ && !SelectedAnnotation()) selected_.reset();
         crop_ = document_->Freeze().crop;
-        RefreshToolbar();
+        if (hadSelection) RefreshToolbar();
         Refresh();
         break;
+    }
+    case EditorAction::DeleteAnnotation:
+        if (selected_) {
+            document_->Remove(*selected_);
+            selected_.reset();
+            RefreshToolbar();
+            Refresh();
+        }
+        break;
+    case EditorAction::DuplicateAnnotation: DuplicateAnnotation(); break;
+    case EditorAction::EditAnnotationText: EditAnnotationText(); break;
     case EditorAction::Copy: Submit(Output::Copy, document_->Freeze(), sessionId_); break;
     case EditorAction::Save: Submit(Output::Save, document_->Freeze(), sessionId_); break;
     case EditorAction::QuickSave: Submit(Output::QuickSave, document_->Freeze(), sessionId_); break;
     case EditorAction::Pin: Submit(Output::Pin, document_->Freeze(), sessionId_); break;
+    case EditorAction::NewPin: Submit(Output::NewPin, document_->Freeze(), sessionId_); break;
+    case EditorAction::CancelRecognition: CancelRecognition(); break;
     case EditorAction::Recognize: RecognizeView(document_->Freeze(), RecognitionKind::Text, sessionId_); break;
+    case EditorAction::RecognizeCopy: RecognizeView(document_->Freeze(), RecognitionKind::Text, sessionId_, true); break;
     case EditorAction::ScanCode: RecognizeView(document_->Freeze(), RecognitionKind::Qr, sessionId_); break;
     case EditorAction::Scroll: StartLive(LiveMode::Scroll); return;
     case EditorAction::Record: StartLive(LiveMode::Record); return;
+    case EditorAction::RecordWithAudio: StartLive(LiveMode::Record, true); return;
+    case EditorAction::Reselect:
+        Reselect();
+        return;
     case EditorAction::Close:
-        Cancel();
+        CloseEditor();
         return;
     }
-    if (overlay_ && !toolbar_->TextOpen()) {
-        overlay_->Focus();
+    if (overlay_ && previousTool != tool_) {
+        if (tool_) selected_.reset();
+        RefreshToolbar();
+        Refresh();
     }
+    FocusEditor();
 }
 
-void CaptureSession::RecognizeView(const DocumentView& view, RecognitionKind kind, uint64_t session) {
+/// Apply parameters to future strokes or to the mark selected in the editor.
+void CaptureSession::ApplyParameters(EditorAction target, AnnotationParameters parameters) {
+    if (!document_ || busy_ || drag_ != Drag::None || toolbar_->TextOpen()) return;
+    CommitNudge();
+    if (tool_) {
+        if (ActiveTool(tool_) != target) return;
+        toolParameters_[static_cast<size_t>(*tool_)] = parameters;
+    } else {
+        const auto selected = SelectedAnnotation();
+        if (!selected || ActiveTool(selected->tool) != target || ParametersOf(*selected) == parameters) return;
+        auto updated = *selected;
+        updated.color = parameters.color;
+        updated.width = parameters.width;
+        updated.mosaicBlock = parameters.mosaicBlock;
+        document_->Replace(updated.id, std::move(updated));
+    }
+    RefreshToolbar();
+    Refresh();
+    FocusEditor();
+}
+
+/// Duplicate a mark with a small offset when there is room inside the crop.
+void CaptureSession::DuplicateAnnotation() {
+    const auto selected = SelectedAnnotation();
+    if (!selected) return;
+    auto copy = *selected;
+    const auto bounds = AnnotationBounds(copy);
+    auto offset = ConstrainAnnotationOffset(bounds, crop_, {12, 12});
+    const auto reverse = ConstrainAnnotationOffset(bounds, crop_, {-12, -12});
+    if (!offset.x) offset.x = reverse.x;
+    if (!offset.y) offset.y = reverse.y;
+    // An irregular selection can clip the offset into transparent space.
+    if (!document_->Mask()) MoveAnnotation(copy, offset);
+    selected_ = document_->Add(std::move(copy));
+    RefreshToolbar();
+    Refresh();
+}
+
+/// Edit an existing text mark in the native text input dialog.
+void CaptureSession::EditAnnotationText() {
+    const auto selected = SelectedAnnotation();
+    if (!selected || selected->tool != AnnotationTool::Text || selected->points.empty() || !toolbar_) return;
+    const auto point = selected->points.front();
+    const auto anchor = Offset(ScaleBounds({point.x, point.y, point.x + 1, point.y + 1}, viewScale_), origin_.x, origin_.y);
+    const auto expected = sessionId_;
+    toolbar_->ShowText({anchor.left, anchor.top}, [this, expected, id = selected->id](std::wstring content) {
+        if (!AcceptsResult(expected)) return;
+        const auto original = document_->Find(id);
+        if (original && !content.empty() && content != original->text) {
+            auto updated = *original;
+            updated.text = std::move(content);
+            document_->Replace(id, std::move(updated));
+            Refresh();
+        }
+        FocusEditor();
+    }, selected->text);
+}
+
+/// Open the existing text editor for the topmost annotation under the pointer.
+bool CaptureSession::EditTextAt(PointPx point) {
+    if (!document_ || tool_ || drag_ != Drag::None || toolbar_->TextOpen()) return false;
+    CommitNudge();
+    const auto mark = HitAnnotation(document_->Freeze(), point);
+    if (!mark || mark->tool != AnnotationTool::Text) return false;
+    selected_ = mark->id;
+    RefreshToolbar();
+    Refresh();
+    Edit(EditorAction::EditAnnotationText);
+    return true;
+}
+
+void CaptureSession::RecognizeView(const DocumentView& view, RecognitionKind kind, uint64_t session, bool copyText) {
+    if (session && recognitionPending_) return;
+    const auto copyTicket = copyText ? ++clipboardIntent_ : 0;
     const auto id = ++recognitionId_;
-    graphics_.Post([this, view, kind, session, id](GraphicsDevice& graphics) {
+    recognitionPending_ = session != 0;
+    if (recognitionPending_) {
+        editorStatus_ = copyText ? L"正在识别并复制 · Esc 可取消" : L"正在识别 · Esc 可取消";
+        Refresh();
+    }
+    if (!graphics_.Post([this, view, kind, session, id, copyTicket](GraphicsDevice& graphics) {
         Result<CpuImage> pixels = Failure{E_FAIL, L"无法读取识别选区。"};
         try {
             graphics.Ensure();
             pixels = ImageRenderer(graphics).RenderDocument(view, RenderContent::OriginalOnly);
         } catch (...) {}
-        post_([this, kind, session, id, pixels = std::move(pixels)]() mutable {
+        post_([this, kind, session, id, copyTicket, pixels = std::move(pixels)]() mutable {
             if (recognitionId_ != id || (session && !AcceptsResult(session))) return;
             if (const auto* failure = std::get_if<Failure>(&pixels)) {
+                recognitionPending_ = false;
+                editorStatus_ = L"无法读取识别选区，可重试。";
                 notice_(failure->message);
+                if (session) Refresh();
                 return;
             }
             if (!recognition_) recognition_ = std::make_unique<RecognitionService>();
             recognition_->Start({session, id, kind, std::get<CpuImage>(std::move(pixels))},
-                [this, id, session](Result<RecognitionResult> result) {
-                    post_([this, id, session, result = std::move(result)] {
+                [this, id, session, copyTicket](Result<RecognitionResult> result) {
+                    post_([this, id, session, copyTicket, result = std::move(result)] {
                         if (recognitionId_ != id || (session && !AcceptsResult(session))) return;
+                        recognitionPending_ = false;
+                        editorStatus_.clear();
                         if (const auto* data = std::get_if<RecognitionResult>(&result)) {
+                            if (copyTicket && copyTicket == clipboardIntent_ && !data->text.empty()) {
+                                if (SUCCEEDED(TryWriteClipboardText(owner_, data->text))) {
+                                    editorStatus_ = L"已复制识别文字";
+                                    if (session) Refresh();
+                                    else notice_(editorStatus_);
+                                    return;
+                                }
+                                notice_(L"剪贴板正在使用，可在结果窗口重试复制。");
+                            }
                             if (!recognitionWindow_) recognitionWindow_ = std::make_unique<RecognitionWindow>(instance_, owner_);
-                            recognitionWindow_->Show(*data);
-                        } else notice_(std::get<Failure>(result).message);
+                            std::function<void()> closed;
+                            if (session) closed = [this, session] {
+                                post_([this, session] {
+                                    if (AcceptsResult(session)) FocusEditor();
+                                });
+                            };
+                            recognitionWindow_->Show(*data, std::move(closed));
+                        } else {
+                            editorStatus_ = L"识别未完成，可重试。";
+                            notice_(std::get<Failure>(result).message);
+                        }
+                        if (session) Refresh();
                     });
                 });
         });
-    });
+    })) {
+        recognitionPending_ = false;
+        editorStatus_ = L"识别任务暂时无法启动，请重试。";
+        if (session) Refresh();
+        else notice_(editorStatus_);
+    }
+}
+
+/// Reject any late result from the cancelled recognition request.
+void CaptureSession::CancelRecognition() {
+    if (!recognitionPending_) return;
+    ++recognitionId_;
+    recognitionPending_ = false;
+    if (recognition_) recognition_->Cancel(sessionId_);
+    editorStatus_ = L"已取消识别，可继续编辑。";
+    Refresh();
 }
 
 void CaptureSession::CopyColor(PointPx point) {
     if (!ImageBounds(source_).Contains(point)) {
         return;
     }
+    const auto intent = ++clipboardIntent_;
     const auto id = sessionId_;
-    graphics_.Post([this, id, point, source = source_](GraphicsDevice& graphics) {
+    const auto format = colorFormat_;
+    graphics_.Post([this, id, intent, point, format, source = source_](GraphicsDevice& graphics) {
         auto result = ImageRenderer(graphics).ReadPixel(source, point);
-        post_([this, id, result = std::move(result)] {
-            if (!AcceptsResult(id)) return;
+        post_([this, id, intent, format, result = std::move(result)] {
+            if (!AcceptsResult(id) || intent != clipboardIntent_ || state_ != State::Selecting || busy_) return;
             if (const auto* color = std::get_if<Bgra8>(&result); color && color->alpha) {
-                wchar_t hex[8]{};
-                swprintf_s(hex, L"#%02X%02X%02X", color->red, color->green, color->blue);
-                const HRESULT status = TryWriteClipboardText(owner_, hex);
-                notice_(SUCCEEDED(status) ? L"已复制色值 " + std::wstring(hex) : L"剪贴板正在使用，请重试。");
+                wchar_t value[32]{};
+                FormatColorValue(value, *color, format);
+                const HRESULT status = TryWriteClipboardText(owner_, value);
+                editorStatus_ = SUCCEEDED(status) ? L"已复制色值 " + std::wstring(value) : L"剪贴板正在使用，请重试。";
+            } else {
+                editorStatus_ = L"当前位置没有可复制的色值。";
             }
+            Refresh();
         });
     });
 }
@@ -748,20 +1427,27 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
         }
         if (!destination) {
             busy_ = false;
+            FocusEditor();
             return;
         }
     }
     if (output == Output::QuickSave) {
-        directory = saveDirectory_();
+        directory = preferences_.saveDirectory;
         if (!directory.is_absolute()) {
             notice_(L"请在设置中选定快速保存目录。");
             return;
         }
     }
+    if (output == Output::Copy) ++clipboardIntent_;
     busy_ = true;
+    if (id) {
+        editorStatus_ = output == Output::Copy ? L"正在准备复制…" : L"正在处理输出…";
+        Refresh();
+    }
+    const auto quickFormat = preferences_.quickSaveFormat == QuickSaveFormat::Jpeg ? ImageFormat::Jpeg : ImageFormat::Png;
     const PointPx position{origin_.x + view.crop.left, origin_.y + view.crop.top};
     const auto oldPin = editingPin_;
-    graphics_.Post([this, id, output, view, position, oldPin, rotation, destination = std::move(destination),
+    if (!graphics_.Post([this, id, output, view, position, oldPin, rotation, quickFormat, destination = std::move(destination),
                     directory = std::move(directory)](GraphicsDevice& graphics) mutable {
         const auto fail = [this, id](std::wstring message) {
             post_([this, id, message = std::move(message)] { FinishOutput(id, message, false); });
@@ -769,22 +1455,28 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
         try {
             graphics.Ensure();
             ImageRenderer renderer(graphics);
-            if (output == Output::Pin) {
+            if (output == Output::Pin || output == Output::NewPin) {
                 auto asset = MakePinAsset(renderer, view);
-                post_([this, id, position, oldPin, asset = std::move(asset)]() mutable {
+                post_([this, id, output, position, oldPin, asset = std::move(asset)]() mutable {
                     if (id && !AcceptsResult(id)) return;
                     if (const auto* failure = std::get_if<Failure>(&asset)) {
                         FinishOutput(id, failure->message, false);
                         return;
                     }
                     auto& value = std::get<PinAsset>(asset);
-                    if (const auto pin = oldPin.lock()) {
+                    const auto pin = output == Output::Pin ? oldPin.lock() : nullptr;
+                    if (pin) {
+                        if (!pinHistory_.RememberEdit(pin)) {
+                            FinishOutput(id, L"原贴图超出撤销容量。可从“更多”选择“另存为新贴图”。", false);
+                            return;
+                        }
                         pin->ReplaceAsset(std::move(value));
                     } else if (!AddPin(std::move(value), position)) {
                         FinishOutput(id, L"无法创建贴图窗口。", false);
                         return;
                     }
-                    FinishOutput(id, {}, true);
+                    FinishOutput(id, pin && preferences_.showHints ? L"已应用。可在贴图菜单撤销上次应用。" : L"",
+                                 true, output);
                 });
                 return;
             }
@@ -795,7 +1487,7 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
             }
             auto image = std::get<CpuImage>(std::move(result));
             if (rotation) image = RotatePinImage(image, rotation);
-            io_->Post([this, id, output, image = std::move(image),
+            io_->Post([this, id, output, quickFormat, image = std::move(image),
                        destination = std::move(destination), directory = std::move(directory)]() mutable {
                 if (output == Output::Copy) {
                     auto payload = BuildClipboardPayload(image);
@@ -819,8 +1511,8 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
                     std::filesystem::create_directories(directory, error);
                     if (!error) {
                         for (unsigned suffix = 0; suffix < 1000; ++suffix) {
-                            path = MakeQuickSavePath(directory, ImageFormat::Png, suffix);
-                            saved = SaveImage(image, ImageFormat::Png, path, false);
+                            path = MakeQuickSavePath(directory, quickFormat, suffix);
+                            saved = SaveImage(image, quickFormat, path, false);
                             if (saved != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
                                 saved != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
                                 break;
@@ -830,14 +1522,18 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
                 }
                 const auto message = SUCCEEDED(saved) ? L"已保存到 " + path.wstring()
                     : std::wstring(L"无法保存截图，请检查目录权限、可用空间或文件占用。");
-                post_([this, id, message, saved] { FinishOutput(id, message, SUCCEEDED(saved)); });
+                post_([this, id, output, message, saved, path = std::move(path)] {
+                    if (id && !AcceptsResult(id)) return;
+                    if (SUCCEEDED(saved)) lastSavedImage_ = path;
+                    FinishOutput(id, message, SUCCEEDED(saved), output);
+                });
             }, [fail] { fail(L"处理截图输出失败，请重试。"); });
         } catch (const winrt::hresult_error&) {
             fail(L"图形设备暂时不可用，请重新截图。");
         } catch (...) {
             fail(L"无法完成图像输出，请重试。");
         }
-    });
+    })) FinishOutput(id, L"无法启动截图输出，请重试。", false);
 }
 
 void CaptureSession::BeginCopy(ClipboardPayload payload, uint64_t id) {
@@ -867,19 +1563,28 @@ void CaptureSession::OnTimer(UINT_PTR timer) {
     FinishOutput(id, SUCCEEDED(result) ? L"截图已复制。" : L"剪贴板正在使用，请稍后重试。", SUCCEEDED(result));
 }
 
-void CaptureSession::FinishOutput(uint64_t id, std::wstring message, bool success) {
-    if (id && !AcceptsResult(id)) {
+void CaptureSession::FinishOutput(uint64_t id, std::wstring message, bool success, Output output) {
+    if (id && !AcceptsResult(id)) return;
+    busy_ = false;
+    if (!message.empty()) notice_(message);
+    if (!id || !document_) return;
+    const bool pin = output == Output::Pin || output == Output::NewPin;
+    if (success && rememberRegion_ && !document_->Mask() &&
+        std::holds_alternative<std::shared_ptr<const CaptureSnapshot>>(source_)) {
+        lastRegion_ = Offset(document_->Freeze().crop, origin_.x, origin_.y);
+        lastMonitorLayout_.clear();
+        for (const auto& monitor : topology_.monitors) lastMonitorLayout_.emplace_back(monitor.bounds, monitor.dpi);
+    }
+    if (success && output != Output::Copy) savedRevision_ = document_->Revision();
+    if (success && (pin || copyOnConfirm_ || !preferences_.keepEditingAfterOutput)) {
+        Cancel();
         return;
     }
-    busy_ = false;
-    if (!message.empty()) {
-        notice_(message);
-    }
-    if (success && id) {
-        Cancel();
-    } else if (overlay_) {
-        overlay_->Focus();
-    }
+    if (std::exchange(copyOnConfirm_, false)) RefreshToolbar();
+    editorStatus_ = success ? output == Output::Copy ? L"已复制，可继续编辑。" : L"已保存，可继续编辑。"
+                            : std::move(message);
+    Refresh();
+    FocusEditor();
 }
 
 bool CaptureSession::AddPin(PinAsset asset, PointPx anchor, std::optional<PinViewState> state) {
@@ -899,18 +1604,41 @@ bool CaptureSession::AddPin(PinAsset asset, PointPx anchor, std::optional<PinVie
     return true;
 }
 
+/// Remove the pin and keep its current appearance in the bounded history.
+bool CaptureSession::ArchiveAndClosePin(PinWindow& pin) {
+    pinHistory_.TakeEdit(pin);
+    const bool restorable = pinHistory_.Remember({pin.Asset(), pin.ViewState()});
+    pin.Close();
+    std::erase_if(pins_, [&](const auto& window) { return window.get() == &pin; });
+    return restorable;
+}
+
 void CaptureSession::InteractPin(PinWindow& pin, PinAction action) {
     if (action == PinAction::Close) {
-        pinHistory_.Remember({pin.Asset(), pin.ViewState()});
-        pin.Close();
-        std::erase_if(pins_, [&](const auto& window) { return window.get() == &pin; });
+        if (!pinHistory_.CanRememberClosed(pin)) {
+            const HWND foreground = GetForegroundWindow();
+            const HWND parent = GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId() ? foreground : owner_;
+            if (MessageBoxW(parent, L"这张贴图超出历史容量，关闭后无法恢复。仍要关闭？",
+                            L"关闭贴图", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+            if (std::ranges::none_of(pins_, [&](const auto& current) { return current.get() == &pin; })) return;
+        }
+        const bool restorable = ArchiveAndClosePin(pin);
+        if (restorable && settings_().showHints) notice_(L"贴图已关闭，可从托盘恢复最近贴图。");
+        else if (!restorable) notice_(L"此贴图超出历史容量，已关闭且无法从历史恢复。");
         return;
     }
     if (busy_ || state_ != State::Idle) {
         return;
     }
-    if (action == PinAction::Copy) {
-        Submit(Output::Copy, pin.View(), 0, pin.ViewState().rotation);
+    if (action == PinAction::UndoApply) {
+        if (auto previous = pinHistory_.TakeEdit(pin)) {
+            pin.ReplaceAsset(std::move(*previous));
+            if (settings_().showHints) notice_(L"已恢复应用前的贴图。");
+        }
+        return;
+    }
+    if (action == PinAction::Copy || action == PinAction::Save) {
+        Submit(action == PinAction::Copy ? Output::Copy : Output::Save, pin.View(), 0, pin.ViewState().rotation);
         return;
     }
     if (action == PinAction::Recognize || action == PinAction::ScanCode) {
@@ -932,6 +1660,7 @@ void CaptureSession::InteractPin(PinWindow& pin, PinAction action) {
     const auto size = ScaleBounds(view.crop, scale);
     const PointPx origin{std::clamp(position.x, work.left, std::max(work.left, work.right - size.Width())),
         std::clamp(position.y, work.top, std::max(work.top, work.bottom - size.Height() - 80))};
+    preferences_ = settings_();
     topology_ = ReadDesktopTopology();
     editingPin_ = pin.weak_from_this();
     ++sessionId_;
@@ -995,8 +1724,59 @@ void CaptureSession::ExitPinPassthrough() {
     for (const auto& pin : pins_) pin->SetPassthrough(false);
 }
 
+/// Report whether any pinned window is currently shown on the desktop.
+bool CaptureSession::AnyPinVisible() const noexcept {
+    return std::ranges::any_of(pins_, [](const auto& pin) { return pin->Visible(); });
+}
 
-void CaptureSession::StartLive(LiveMode mode) {
+/// Change the visibility of every pin as a group.
+void CaptureSession::TogglePinsVisible() {
+    const bool visible = !AnyPinVisible();
+    for (const auto& pin : pins_) pin->SetVisible(visible);
+}
+
+
+/// Snapshot the current windows for a tray menu without keeping any pin alive.
+std::vector<CaptureSession::PinListing> CaptureSession::CurrentPins() const {
+    std::vector<PinListing> list;
+    list.reserve(pins_.size());
+    for (const auto& pin : pins_) {
+        const auto& image = pin->Asset().base;
+        if (!image) continue;
+        PointPx size{image->width, image->height};
+        if (pin->ViewState().rotation % 2) std::swap(size.x, size.y);
+        list.push_back({pin, size, pin->Visible()});
+    }
+    return list;
+}
+
+/// Reveal the specific pin selected from a possibly stale tray menu.
+void CaptureSession::RevealPin(const std::weak_ptr<PinWindow>& candidate) {
+    if (const auto pin = candidate.lock(); pin && std::ranges::find(pins_, pin) != pins_.end()) {
+        pin->Reveal();
+    }
+}
+
+/// Confirm once, then close the pictured set of pins through the normal history path.
+void CaptureSession::CloseAllPins() {
+    if (pins_.empty()) return;
+    const auto batch = pins_;
+    const auto message = L"关闭当前 " + std::to_wstring(batch.size()) +
+        L" 张贴图？可从托盘恢复历史容量内最近关闭的贴图。";
+    if (MessageBoxW(owner_, message.c_str(), L"关闭全部贴图", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) {
+        return;
+    }
+    size_t closed = 0;
+    for (const auto& pin : batch) {
+        if (std::ranges::find(pins_, pin) == pins_.end()) continue;
+        ArchiveAndClosePin(*pin);
+        ++closed;
+    }
+    if (closed && settings_().showHints) notice_(L"已关闭 " + std::to_wstring(closed) + L" 张贴图。");
+}
+
+/// Start recording with the configured audio unless an explicit choice is requested.
+void CaptureSession::StartLive(LiveMode mode, bool chooseAudio) {
     if (!document_ || busy_ || state_ != State::Editing) return;
     const auto view = document_->Freeze();
     if (viewScale_ != 1.0f || !editingPin_.expired()) {
@@ -1005,35 +1785,39 @@ void CaptureSession::StartLive(LiveMode mode) {
     }
     auto request = MakeLiveRequest(topology_, Offset(view.crop, origin_.x, origin_.y), view.mask.get());
     if (const auto* failure = std::get_if<Failure>(&request)) { notice_(failure->message); return; }
-    const auto menu = CreatePopupMenu();
-    if (!menu) return;
-    if (mode == LiveMode::Scroll) {
-        AppendMenuW(menu, MF_STRING, 1, L"纵向长截图");
-        AppendMenuW(menu, MF_STRING, 2, L"横向长截图");
-    } else {
-        AppendMenuW(menu, MF_STRING, 1, L"静音录制");
-        AppendMenuW(menu, MF_STRING, 2, L"录制系统声音");
-        AppendMenuW(menu, MF_STRING, 3, L"录制麦克风");
-        AppendMenuW(menu, MF_STRING, 4, L"录制系统声音和麦克风");
+    const bool scrolling = mode == LiveMode::Scroll;
+    auto direction = ScrollDirection::Vertical;
+    auto audio = preferences_.recordingAudio;
+    if (scrolling || chooseAudio) {
+        const ContextMenuItem scroll[]{{1, L"纵向长截图"}, {2, L"横向长截图"}};
+        const ContextMenuItem record[]{
+            {1, L"静音录制", {}, true, audio == RecordingAudio::Silent},
+            {2, L"录制系统声音", {}, true, audio == RecordingAudio::System},
+            {3, L"录制麦克风", {}, true, audio == RecordingAudio::Microphone},
+            {4, L"录制系统声音和麦克风", {}, true, audio == RecordingAudio::Both}
+        };
+        const auto expected = sessionId_;
+        busy_ = true;
+        const HWND foreground = GetForegroundWindow();
+        const HWND parent = GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId() ? foreground : owner_;
+        const auto choices = scrolling ? std::span<const ContextMenuItem>{scroll} : std::span<const ContextMenuItem>{record};
+        const auto choice = ShowContextMenu(parent, CursorPosition(), choices);
+        if (!AcceptsResult(expected)) return;
+        busy_ = false;
+        if (!choice) {
+            FocusEditor();
+            return;
+        }
+        if (scrolling && choice == 2) direction = ScrollDirection::Horizontal;
+        if (!scrolling) audio = static_cast<RecordingAudio>(choice - 1);
     }
-    const auto point = CursorPosition();
-    const auto expected = sessionId_;
-    busy_ = true;
-    HWND parent = GetForegroundWindow();
-    DWORD pid{};
-    GetWindowThreadProcessId(parent, &pid);
-    if (pid != GetCurrentProcessId()) parent = owner_;
-    const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, parent, nullptr);
-    DestroyMenu(menu);
-    if (!AcceptsResult(expected)) return;
-    busy_ = false;
-    if (!choice) return;
-    if (recognition_) recognition_->Cancel(sessionId_);
+    if (!ConfirmDiscard(L"完成采集后会打开新结果，当前未保存的编辑将被释放。取消采集可返回。继续？")) return;
+    CancelRecognition();
     auto configuration = std::get<LiveCaptureRequest>(request);
-    configuration.includeCursor = mode == LiveMode::Record;
-    const auto direction = choice == 2 ? ScrollDirection::Horizontal : ScrollDirection::Vertical;
-    const RecordingOptions options{RecordingExtent(configuration.region), 30, choice == 2 || choice == 4,
-                                                                            choice == 3 || choice == 4};
+    configuration.includeCursor = !scrolling;
+    const bool system = !scrolling && (audio == RecordingAudio::System || audio == RecordingAudio::Both);
+    const bool microphone = !scrolling && (audio == RecordingAudio::Microphone || audio == RecordingAudio::Both);
+    const RecordingOptions options{RecordingExtent(configuration.region), 30, system, microphone};
     const auto id = ++sessionId_;
     timing_ = {};
     drag_ = Drag::None;
@@ -1053,8 +1837,16 @@ void CaptureSession::StartLive(LiveMode mode) {
     }
 }
 
+bool CaptureSession::CanControlLive() const noexcept {
+    return live_ && live_->CanControl();
+}
+
 void CaptureSession::FinishLive() {
-    if (live_ && live_->Active()) live_->Finish();
+    if (CanControlLive()) live_->Finish();
+}
+
+void CaptureSession::CancelLive() {
+    if (CanControlLive()) live_->RequestCancel();
 }
 
 void CaptureSession::RestoreEditor() {
@@ -1075,7 +1867,7 @@ void CaptureSession::CompleteLive(uint64_t id, LiveOutcome outcome) {
     } else if (const auto* scroll = std::get_if<CompletedScroll>(&outcome)) {
         const auto result = *scroll;
         if (!FitsImageLimits(result.crop)) {
-            longResult_ = result;
+            longResults_.push_back(result);
             Cancel();
             notice_(L"超长截图已就绪。可从托盘保存 PNG。");
             return;
@@ -1086,7 +1878,7 @@ void CaptureSession::CompleteLive(uint64_t id, LiveOutcome outcome) {
             post_([this, id, read, result, pixels = std::move(pixels)]() mutable {
                 if (!AcceptsResult(id) || state_ != State::Live) return;
                 if (FAILED(read)) {
-                    longResult_ = result;
+                    longResults_.push_back(result);
                     notice_(L"无法打开长图编辑。可从托盘重试保存 PNG。");
                     RestoreEditor();
                     return;
@@ -1104,18 +1896,42 @@ void CaptureSession::CompleteLive(uint64_t id, LiveOutcome outcome) {
             });
         }, [this, id, result] {
             post_([this, id, result] {
-                if (AcceptsResult(id)) { longResult_ = result; RestoreEditor(); }
+                if (AcceptsResult(id)) {
+                    longResults_.push_back(result);
+                    notice_(L"无法打开长图编辑。可从托盘重试保存 PNG。");
+                    RestoreEditor();
+                }
             });
         });
-    } else RestoreEditor();
+    } else {
+        editorStatus_ = L"已取消采集，已返回原截图编辑。";
+        RestoreEditor();
+    }
+}
+
+/// Copy the last successful image export path from the tray menu.
+void CaptureSession::CopyLastSavedPath() {
+    if (lastSavedImage_.empty() || busy_) return;
+    ++clipboardIntent_;
+    const auto status = TryWriteClipboardText(owner_, lastSavedImage_.native());
+    notice_(SUCCEEDED(status) ? L"已复制截图文件路径。" : L"剪贴板正在使用，请重试。");
+}
+
+/// Open the folder that received the last successful image export.
+void CaptureSession::OpenLastSavedFolder() const {
+    if (lastSavedImage_.empty()) return;
+    const auto folder = lastSavedImage_.parent_path();
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(owner_, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        notice_(L"无法打开截图所在文件夹。");
+    }
 }
 
 void CaptureSession::SaveLongCapture() {
-    if (!longResult_ || busy_ || state_ == State::Live) return;
+    if (longResults_.empty() || busy_ || state_ == State::Live) return;
     busy_ = true;
     const auto destination = AskSaveTarget(owner_, true);
     if (!destination) { busy_ = false; return; }
-    const auto result = *longResult_;
+    const auto result = longResults_.front();
     io_->Post([this, result, destination = *destination] {
         const auto saved = SavePngRows(result.crop.Width(), result.crop.Height(),
             [result](uint32_t first, uint32_t count, std::span<std::byte> bytes) {
@@ -1124,7 +1940,10 @@ void CaptureSession::SaveLongCapture() {
         post_([this, result, saved, path = destination.path] {
             busy_ = false;
             if (SUCCEEDED(saved)) {
-                if (longResult_ && longResult_->store == result.store) longResult_.reset();
+                if (!longResults_.empty() && longResults_.front().store == result.store) {
+                    longResults_.pop_front();
+                }
+                lastSavedImage_ = path;
                 notice_(L"长截图已保存到 " + path.wstring());
             } else notice_(L"长截图保存失败，已保留，可重试。");
         });

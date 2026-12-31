@@ -84,14 +84,18 @@ void ElementHitTest::Run() {
             automation = nullptr;
         }
     }
+    auto nextLookup = Clock::now();
     for (;;) {
         std::optional<Job> job;
         {
             std::unique_lock lock(lock_);
             ready_.wait(lock, [this] { return stop_ || next_.has_value(); });
+            // Keep the newest pointer while throttling, including the last point after movement stops.
+            ready_.wait_until(lock, nextLookup, [this] { return stop_; });
             if (stop_) break;
             job.swap(next_);
         }
+        nextLookup = Clock::now() + std::chrono::milliseconds(35);
         job->completion({job->request, automation ? FindControl(automation.get(), job->request) : std::nullopt});
     }
     automation = nullptr;

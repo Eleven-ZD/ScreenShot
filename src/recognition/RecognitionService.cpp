@@ -1,10 +1,9 @@
 #include "recognition/RecognitionService.h"
 
-#ifdef SCREENSHOT_FULL
 #include <tesseract/baseapi.h>
 #include <tesseract/ocrclass.h>
+#include <tesseract/resultiterator.h>
 #include <ZXing/ReadBarcode.h>
-#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -12,7 +11,6 @@
 
 namespace screenshot {
 
-#ifdef SCREENSHOT_FULL
 namespace {
 
 std::filesystem::path ModelDirectory() {
@@ -51,6 +49,21 @@ bool CancelOcr(void* cancel, int) {
     return static_cast<const std::stop_token*>(cancel)->stop_requested();
 }
 
+// Tesseract supplies UTF-8 paths; open the model through the native wide filesystem API.
+bool ReadModelFile(const char* filename, std::vector<char>* data) {
+    try {
+        const auto name = std::filesystem::path(winrt::to_hstring(filename).c_str());
+        std::ifstream stream(name, std::ios::binary | std::ios::ate);
+        const auto size = stream.tellg();
+        if (size <= 0 || size > 128 * 1024 * 1024) return false;
+        data->resize(static_cast<size_t>(size));
+        stream.seekg(0);
+        return static_cast<bool>(stream.read(data->data(), static_cast<std::streamsize>(data->size())));
+    } catch (...) {
+        return false;
+    }
+}
+
 Result<RecognitionResult> ReadText(const RecognitionRequest& request, const Raster& raster,
                                    std::stop_token stop, RecognitionResult result, const std::filesystem::path& directory) {
     const auto model = directory.empty() ? ModelDirectory() : directory;
@@ -60,7 +73,8 @@ Result<RecognitionResult> ReadText(const RecognitionRequest& request, const Rast
     }
     tesseract::TessBaseAPI engine;
     const auto path = winrt::to_string(winrt::hstring(model.c_str()));
-    if (engine.Init(path.c_str(), "chi_sim+eng", tesseract::OEM_LSTM_ONLY) != 0) {
+    if (engine.Init(path.c_str(), 0, "chi_sim+eng", tesseract::OEM_LSTM_ONLY,
+                    nullptr, 0, nullptr, nullptr, false, ReadModelFile) != 0) {
         return Failure{E_FAIL, L"无法加载本地 OCR 模型。"};
     }
     engine.SetPageSegMode(tesseract::PSM_AUTO);
@@ -89,13 +103,11 @@ Result<RecognitionResult> ReadText(const RecognitionRequest& request, const Rast
 }
 
 }
-#endif
 
 Result<RecognitionResult> Recognize(const RecognitionRequest& request, std::stop_token stop,
                                     const std::filesystem::path& modelOverride) {
     if (!request.pixels.Valid()) return Failure{E_INVALIDARG, L"没有可识别的选区。"};
     if (stop.stop_requested()) return Failure{E_ABORT, L"识别已取消。"};
-#ifdef SCREENSHOT_FULL
     RecognitionResult result{request.session, request.id, request.kind, {}, {}};
     const auto raster = Grayscale(request.pixels);
     if (request.kind == RecognitionKind::Text) return ReadText(request, raster, stop, std::move(result), modelOverride);
@@ -115,10 +127,6 @@ Result<RecognitionResult> Recognize(const RecognitionRequest& request, std::stop
         result.locations.push_back({text, bounds, 100});
     }
     return result;
-#else
-    (void)modelOverride;
-    return Failure{E_NOTIMPL, L"文字和二维码识别请使用完整发行版。"};
-#endif
 }
 
 RecognitionService::~RecognitionService() {

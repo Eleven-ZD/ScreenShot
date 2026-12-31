@@ -281,7 +281,7 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
     const auto rect = MakeSelection(shape.points.front(), shape.points.back());
     const auto drawRect = RectF(rect);
     if (shape.tool == AnnotationTool::Mosaic) {
-        DrawMosaic(source, rect);
+        DrawMosaic(source, rect, shape.mosaicBlock);
         return;
     }
 
@@ -339,7 +339,9 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
     case AnnotationTool::Number: {
         const auto radius = std::max(10.0f, shape.width * 4);
         context_->FillEllipse(D2D1::Ellipse(first, radius, radius), brush.get());
-        DrawText(shape.text, AnnotationBounds(shape), radius * 1.2f, D2D1::ColorF(D2D1::ColorF::White), true);
+        const auto brightness = 213u * shape.color.red + 715u * shape.color.green + 72u * shape.color.blue;
+        const auto ink = brightness >= 178000u ? D2D1::ColorF::Black : D2D1::ColorF::White;
+        DrawText(shape.text, AnnotationBounds(shape), radius * 1.2f, D2D1::ColorF(ink), true);
         break;
     }
     default:
@@ -347,13 +349,14 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
     }
 }
 
-void ImageRenderer::DrawMosaic(const ImageSource& source, RectPx rect) {
+void ImageRenderer::DrawMosaic(const ImageSource& source, RectPx rect, unsigned block) {
     rect = Intersect(rect, ImageBounds(source));
     if (rect.Empty()) {
         return;
     }
-    const UINT width = (static_cast<UINT>(rect.Width()) + 11) / 12;
-    const UINT height = (static_cast<UINT>(rect.Height()) + 11) / 12;
+    block = std::clamp(block, 4u, 64u);
+    const UINT width = (static_cast<UINT>(rect.Width()) + block - 1) / block;
+    const UINT height = (static_cast<UINT>(rect.Height()) + block - 1) / block;
     winrt::com_ptr<ID2D1Device> device;
     context_->GetDevice(device.put());
     winrt::com_ptr<ID2D1DeviceContext> mosaic;

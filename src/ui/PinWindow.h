@@ -17,7 +17,7 @@ struct PinAsset {
 Result<PinAsset> MakePinAsset(ImageRenderer& renderer, const DocumentView& view);
 PinAsset RebasePinAsset(std::shared_ptr<const CpuImage> base, const DocumentView& view);
 
-enum class PinAction { Edit, Copy, Recognize, ScanCode, Close };
+enum class PinAction { Edit, Copy, Recognize, ScanCode, Close, UndoApply, Save };
 
 struct PinViewState {
     PointPx position;
@@ -39,10 +39,16 @@ public:
 
     HRESULT Show(PinAsset asset, PointPx anchor);
     void ReplaceAsset(PinAsset asset);
+    void SetUndoApplyAvailable(bool available) noexcept { undoApplyAvailable_ = available; }
     void SetOpacity(float opacity);
     void SetZoom(float zoom);
     void RotateBy(int quarterTurns);
     HRESULT SetPassthrough(bool enabled);
+    /// Show or hide the pin without altering its editing or pass-through state.
+    void SetVisible(bool visible);
+    /// Show the pin and raise it above other pins without taking focus.
+    void Reveal();
+    bool Visible() const noexcept { return window_ && visible_; }
     PinViewState ViewState() const noexcept;
     const PinAsset& Asset() const noexcept { return asset_; }
     void Close() noexcept;
@@ -54,7 +60,7 @@ private:
     struct RenderState;
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
-    void Menu();
+    void Menu(PointPx anchor);
     void ScheduleDraw();
     HRESULT PublishPassthrough(const CpuImage& pixels, uint64_t revision);
 
@@ -71,6 +77,8 @@ private:
     PinAsset asset_;
     float opacity_{1};
     float zoom_{1};
+    bool undoApplyAvailable_{};
+    bool visible_{true};
 };
 
 }

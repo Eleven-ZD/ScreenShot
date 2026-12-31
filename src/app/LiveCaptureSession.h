@@ -38,6 +38,8 @@ public:
                   RecordingOptions options, Completion completed);
     void Finish();
     void Cancel() noexcept;
+    void RequestCancel();
+    bool CanControl() const noexcept { return current_ && !ending_ && !confirmingCancel_; }
     void OnTimer();
     bool Active() const noexcept { return current_ != nullptr; }
     void Reset();
@@ -55,6 +57,8 @@ private:
     std::thread worker_;
     LiveCaptureRequest request_;
     HWND scrollWindow_{};
+    bool ending_{};
+    bool confirmingCancel_{};
     bool auto_{};
     bool waiting_{};
     uint64_t sentAt_{};

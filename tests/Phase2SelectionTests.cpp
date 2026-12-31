@@ -1,4 +1,6 @@
 #include "Phase2TestKit.h"
+#include "editor/SelectionInteraction.h"
+#include "editor/AnnotationDocument.h"
 #include "capture/ElementHitTest.h"
 #include "graphics/ImageRenderer.h"
 
@@ -9,6 +11,65 @@ using namespace screenshot;
 using namespace phase2;
 
 namespace {
+
+/// Revert a complete contour or a window toggle before committing the selection.
+void SelectionDraftUndo() {
+    SelectionInteraction draft;
+    const RectPx bounds{0, 0, 100, 100};
+    draft.Reset(SelectionMode::Freeform);
+    draft.Press({10, 10});
+    draft.Move({60, 10});
+    draft.Move({60, 60});
+    draft.Release({10, 60}, {});
+    Check(draft.Mask(bounds) != nullptr, "committed freeform");
+    draft.Press({15, 15});
+    draft.Move({50, 15});
+    Check(draft.CancelStroke() && draft.Mask(bounds) != nullptr, "cancel keeps previous contour");
+    Check(draft.Undo() && !draft.Mask(bounds), "undo removes the committed contour");
+
+    draft.Reset(SelectionMode::MultiWindow);
+    draft.Release({}, {2, 2, 50, 50});
+    draft.Release({}, {2, 2, 50, 50});
+    Check(!draft.Mask(bounds) && draft.Undo() && draft.Mask(bounds), "undo restores a toggled window");
+    Check(draft.Undo() && !draft.Mask(bounds), "undo removes the first window");
+}
+
+/// Check monitor-coordinate restoration and bounded single-pixel crop adjustments.
+void RepeatRegionAndKeyboardNudge() {
+    constexpr RectPx desktop{-1920, -120, 1920, 1080};
+    constexpr RectPx source{0, 0, 3840, 1200};
+    const auto remembered = RestoreRegion({-460, -28, 150, 266}, desktop);
+    Check(remembered == RectPx{1460, 92, 2070, 386}, "cross-monitor region must move to image coordinates");
+    Check(!RestoreRegion({-2000, 0, -1700, 200}, desktop), "do not silently clip a saved region");
+    Check(NudgeCrop(*remembered, {1, -1}, source, false) == RectPx{1461, 91, 2071, 385}, "one image pixel");
+    Check(NudgeCrop(*remembered, {10, -10}, source, true) == RectPx{1460, 92, 2080, 376}, "resize the far corner");
+    Check(NudgeCrop({0, 0, 8, 8}, {-10, -10}, source, false) == RectPx{0, 0, 8, 8}, "clamp movement");
+    Check(NudgeCrop({0, 0, 8, 8}, {-10, -10}, source, true) == RectPx{0, 0, 1, 1}, "keep a nonempty crop");
+}
+
+/// Editing a duplicated mark must preserve the original and remain reversible.
+void AnnotationEditsPreserveHistory() {
+    const auto source = std::make_shared<const CpuImage>(Solid(64, 64, {24, 24, 24, 255}));
+    const RectPx crop{0, 0, 64, 64};
+    AnnotationDocument document(source, crop);
+    Annotation mark;
+    mark.tool = AnnotationTool::Text;
+    mark.points = {{20, 20}};
+    mark.text = L"A";
+    const auto original = document.Add(mark);
+
+    MoveAnnotation(mark, ConstrainAnnotationOffset(AnnotationBounds(mark), crop, {-30, 10}));
+    const auto copy = document.Add(mark);
+    Check(copy != original && document.Find(original)->points.front() == PointPx{20, 20}, "independent copy");
+    const auto copiedBounds = AnnotationBounds(*document.Find(copy));
+    Check(copiedBounds.left == crop.left && copiedBounds.bottom == crop.bottom, "offset stops at crop boundary");
+    mark.text = L"B";
+    mark.width = 4;
+    Check(document.Replace(copy, mark) && document.Find(copy)->text == L"B", "applied a text and style edit");
+    Check(document.Undo() && document.Find(copy)->text == L"A", "undo restores the copy's text");
+    Check(document.Undo() && !document.Find(copy) && document.Find(original)->text == L"A", "undo removes the copy");
+    Check(document.Redo() && document.Redo() && document.Find(copy)->width == 4, "redo restores the edited copy");
+}
 
 void SelectionMaskUnion() {
     constexpr RectPx input[] = {{0,0,6,6}, {4,4,9,9}};
@@ -60,7 +121,8 @@ int main(int argc, char** argv) {
     winrt::init_apartment();
     try {
         std::vector<Test> cases{{"SelectionMaskUnion", SelectionMaskUnion},
-            {"SelectionPathEvenOdd", SelectionPathEvenOdd}, {"MaskRebase", MaskRebase}, {"ElementHitStale", ElementHitStale}};
+            {"SelectionDraftUndo", SelectionDraftUndo}, {"RepeatRegionAndKeyboardNudge", RepeatRegionAndKeyboardNudge},
+            {"AnnotationEditsPreserveHistory", AnnotationEditsPreserveHistory}, {"SelectionPathEvenOdd", SelectionPathEvenOdd}, {"MaskRebase", MaskRebase}, {"ElementHitStale", ElementHitStale}};
         AddPinTests(cases); AddRecognitionTests(cases); AddLiveCaptureTests(cases); AddScrollTests(cases); AddRecordingTests(cases);
         const std::string_view name = argc == 2 ? argv[1] : "";
         const auto found = std::ranges::find(cases, name, &Test::first);

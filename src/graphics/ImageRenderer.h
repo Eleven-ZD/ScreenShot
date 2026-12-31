@@ -47,7 +47,7 @@ private:
     Result<CpuImage> Render(const ImageSource& source, RectPx crop, const DocumentView* document,
                             RenderContent content = RenderContent::Composited);
     void DrawAnnotation(const ImageSource& source, const Annotation& shape);
-    void DrawMosaic(const ImageSource& source, RectPx rect);
+    void DrawMosaic(const ImageSource& source, RectPx rect, unsigned block);
     void DrawText(const std::wstring& text, RectPx box, float size, D2D1_COLOR_F color,
                   bool centered = false);
 

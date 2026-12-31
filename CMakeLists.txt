@@ -40,12 +40,17 @@ target_sources(ScreenshotCore PRIVATE
     src/scroll/ScrollStitcher.cpp
     src/scroll/ScrollTileStore.cpp
     src/ui/AnnotationToolbar.cpp
+    src/ui/AppWindowStyle.cpp
+    src/ui/CaptureUiLayout.cpp
+    src/ui/ContextMenu.cpp
+    src/ui/ToolbarIcons.cpp
     src/ui/PinContent.cpp
     src/ui/PinHistory.cpp
     src/ui/PinWindow.cpp
     src/ui/RecognitionWindow.cpp
     src/ui/LiveCaptureControls.cpp
     src/ui/RecordingPreview.cpp
+    src/ui/SettingsWindow.cpp
     src/ui/SelectionOverlay.cpp
 )
 target_link_libraries(ScreenshotCore PUBLIC
@@ -71,9 +76,42 @@ if(BUILD_TESTING)
     target_compile_options(Phase1Tests PRIVATE /utf-8 /W4 /permissive- /EHsc)
     target_link_libraries(Phase1Tests PRIVATE ScreenshotCore)
     foreach(test_name IN ITEMS
-        SettingsDefaults SettingsRoundTrip CrossMonitorCrop StaleCaptureResult AnnotationHistory
+        SettingsDefaults SettingsRoundTrip SettingsUpgrade StableAnnotationRevision CrossMonitorCrop StaleCaptureResult AnnotationHistory
         PngAlphaRoundTrip JpegFlattensAlpha ExportKeepsOriginalOnFailure PinCropOwnsOnlySelectedPixels CaptureP95
     )
         add_test(NAME ${test_name} COMMAND Phase1Tests ${test_name})
+    endforeach()
+
+    add_executable(Phase2Tests
+        tests/Phase2SelectionTests.cpp
+        tests/Phase2PinTests.cpp
+        tests/Phase2RecognitionTests.cpp
+        tests/Phase2LiveCaptureTests.cpp
+        tests/Phase2ScrollTests.cpp
+        tests/Phase2RecordingTests.cpp
+    )
+    target_compile_options(Phase2Tests PRIVATE /utf-8 /W4 /permissive- /EHsc /MP)
+    target_link_libraries(Phase2Tests PRIVATE ScreenshotCore WebP::webpdemux)
+    # OCR fixtures load the language models staged next to the application.
+    add_dependencies(Phase2Tests ScreenshotTool)
+
+    set(phase2_tests
+        SelectionMaskUnion SelectionDraftUndo RepeatRegionAndKeyboardNudge AnnotationEditsPreserveHistory SelectionPathEvenOdd MaskRebase ElementHitStale
+        PinClipboardTypes PinQuarterTurn PinRestoreOrder PinHistoryBudget
+        RecognitionCancelled LiveRegionValidation LiveQueueBackpressure LiveTerminalOnce LiveModeCancelRestoresDocument
+        ScrollVerticalOverlap ScrollHorizontalOverlap ScrollRepeatedPattern ScrollFixedHeader ScrollPartialFailure LongPngRowExport
+        RecordingClockMonotonic RecordingAudioGap VideoEvenDimensions RecorderStopFinalize Mp4SyntheticRoundTrip
+        OcrFixture OcrMissingData QrRoundTrip AnimationRoundTrip VideoExportCancellation
+    )
+    foreach(test_name IN LISTS phase2_tests)
+        add_test(NAME ${test_name} COMMAND Phase2Tests ${test_name})
+    endforeach()
+
+    add_executable(Phase3Tests tests/Phase3CaptureUiLayoutTests.cpp)
+    target_compile_options(Phase3Tests PRIVATE /utf-8 /W4 /permissive- /EHsc)
+    target_link_libraries(Phase3Tests PRIVATE ScreenshotCore)
+    foreach(test_name IN ITEMS CapturePanelsStayInWorkArea ToolbarOverflowPreservesActions ResizeHitRespectsDpi ToolbarParameterRowFits ToolbarMovePreservesControls
+                               ToolbarTracksSelectionAtDisplayEdges)
+        add_test(NAME ${test_name} COMMAND Phase3Tests ${test_name})
     endforeach()
 endif()

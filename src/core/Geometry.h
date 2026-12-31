@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -45,5 +46,9 @@ PointPx ScreenToImage(PointPx screen, PointPx origin, float scale) noexcept;
 std::vector<TilePlacement> PlanTiles(RectPx selection, std::span<const RectPx> sourceBounds);
 /// Check dimensions before allocating a GPU or CPU image.
 bool FitsImageLimits(RectPx crop) noexcept;
+/// Move or resize a rectangular crop by image pixels within its source.
+RectPx NudgeCrop(RectPx crop, PointPx delta, RectPx bounds, bool resize) noexcept;
+/// Convert a saved desktop selection to the current snapshot's image coordinates.
+std::optional<RectPx> RestoreRegion(RectPx world, RectPx desktopBounds) noexcept;
 
 }

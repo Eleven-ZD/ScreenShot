@@ -32,10 +32,12 @@ void LiveModeCancelRestoresDocument() {
     AnnotationDocument document(base,{1,1,8,8});
     Annotation annotation; annotation.points={{2,2},{4,5}};
     const auto id=document.Add(annotation);
+    const auto revision = document.Revision();
     std::optional<HRESULT> state;
     MarkLiveEnd(state,E_ABORT);
     const auto view=document.Freeze();
-    Check(view.crop==RectPx{1,1,8,8} && view.annotations[0]->id==id && document.Undo(),"cancel kept editor revision");
+    Check(view.crop==RectPx{1,1,8,8} && view.annotations[0]->id==id &&
+          document.Revision() == revision && document.Undo(),"cancel kept editor revision");
 }
 
 }

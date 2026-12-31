@@ -119,6 +119,11 @@ Result<RecordingArtifact> RecordingSession::Stop(int64_t now) {
     while (SUCCEEDED(failure_) && clock_.VideoAt(videoFrame_).time <= end) {
         if (FAILED(Pump(now))) break;
     }
+    // The ongoing pump leaves a short audio look-ahead; close it even if video is already drained.
+    if (SUCCEEDED(failure_) && (options_.loopback || options_.microphone)) {
+        const auto audio = WriteAudioThrough(clock_.VideoAt(videoFrame_).time);
+        if (FAILED(audio)) failure_ = audio;
+    }
     const auto finalized = writer_.Finalize();
     if (FAILED(finalized) || !videoFrame_) return Failure{FAILED(finalized) ? finalized : E_FAIL, L"录屏文件收尾失败。"};
     return RecordingArtifact{file_, writer_.Hardware(), FAILED(failure_) || audioLost_, clock_.VideoAt(videoFrame_).time};

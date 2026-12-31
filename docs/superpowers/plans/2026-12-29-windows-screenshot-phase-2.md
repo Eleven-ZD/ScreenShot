@@ -179,3 +179,8 @@ HRESULT ExportAnimation(const RecordingArtifact& source, const AnimationOptions&
 - 完整版使用 CMake 配置预设 windows-x64-full 和构建预设 windows-x64-full-release。自动测试获批后，在完整构建目录运行 ctest --test-dir out/build/windows-x64-full -C Release --output-on-failure，覆盖第一阶段回归与第二阶段用例。合格结果为所有获准执行用例通过，输出中列明测试名称和数量。
 - 桌面交互测试已跳过，自动用例能证明纯逻辑与合成文件结果。当前环境不能据此确认 Windows 11 的真实录制、热键交互或性能指标。
 
+## 实施记录
+
+Windows x64 Release 基础版与完整版均已编译和链接。完整发行目录包含 ScreenshotTool.exe、tessdata 中的中英文模型、licenses 中的依赖声明，以及两阶段的自动用例程序。本轮按确认范围仅构建，39 项用例已注册，尚未执行。桌面交互、实机录屏和性能指标仍待验证。
+
+Tesseract 5.5.3 通过 cmake/vcpkg-ports/tesseract 的本地构建配置读取随程序部署的模型。录屏预览使用 Windows 默认 MP4 播放器。尚未保存的超长截图排队供托盘依次保存，多份完成的录屏可在预览窗口切换。
