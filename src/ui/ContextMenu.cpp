@@ -1,22 +1,26 @@
 #include "ui/ContextMenu.h"
+#include "editor/AnnotationDocument.h"
 #include "ui/CaptureUiStyle.h"
+#include "ui/ToolbarIcons.h"
 
 #include <commctrl.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
-#include <array>
 
 namespace screenshot {
 namespace {
 
 using namespace capture_ui;
 
-constexpr unsigned DisabledText = 0x758694;
-constexpr int LabelInset = 29;
-constexpr int TrailingInset = 21;
-constexpr int ShortcutGap = 22;
+constexpr unsigned MenuSurface = 0x202B36;
+constexpr unsigned MenuHover = 0x2F4357;
+constexpr int LabelInset = 36;
+constexpr int TrailingInset = 14;
+constexpr int ShortcutGap = 18;
+constexpr int StrokeSampleWidth = 64;
+constexpr int StrokeSampleGap = 12;
 
 COLORREF GdiColor(unsigned color) {
     return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
@@ -46,6 +50,8 @@ struct MenuSession {
     UINT dpi;
     HMENU menu{};
     HFONT font{};
+    HFONT shortcutFont{};
+    HFONT iconFont{};
     HBRUSH background{};
     bool subclassed{};
     std::vector<const ContextMenuItem*> drawnItems;
@@ -54,6 +60,8 @@ struct MenuSession {
         if (subclassed) RemoveWindowSubclass(owner, Proc, reinterpret_cast<UINT_PTR>(this));
         if (menu) DestroyMenu(menu);
         if (font) DeleteObject(font);
+        if (shortcutFont) DeleteObject(shortcutFont);
+        if (iconFont) DeleteObject(iconFont);
         if (background) DeleteObject(background);
     }
 
@@ -68,7 +76,10 @@ struct MenuSession {
         }
         if (!font) font = CreateFontW(-Px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        background = CreateSolidBrush(GdiColor(Panel));
+        shortcutFont = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        iconFont = CreateToolbarIconFont(Px(16));
+        background = CreateSolidBrush(GdiColor(MenuSurface));
         subclassed = font && background && SetWindowSubclass(owner, Proc,
             reinterpret_cast<UINT_PTR>(this), reinterpret_cast<DWORD_PTR>(this));
     }
@@ -134,14 +145,16 @@ struct MenuSession {
             const auto oldFont = SelectObject(dc, font);
             GetTextExtentPoint32W(dc, item.label.data(), static_cast<int>(item.label.size()), &title);
             if (!item.shortcut.empty()) {
+                if (shortcutFont) SelectObject(dc, shortcutFont);
                 GetTextExtentPoint32W(dc, item.shortcut.data(), static_cast<int>(item.shortcut.size()), &shortcut);
             }
             SelectObject(dc, oldFont);
             ReleaseDC(owner, dc);
         }
-        measure.itemHeight = std::max<UINT>(Px(31), title.cy + Px(10));
+        measure.itemHeight = std::max<UINT>(Px(32), std::max(title.cy, shortcut.cy) + Px(10));
         measure.itemWidth = std::max<UINT>(Px(136), title.cx + Px(LabelInset + TrailingInset) +
-            (item.shortcut.empty() ? 0 : shortcut.cx + Px(ShortcutGap)));
+            (item.shortcut.empty() ? 0 : shortcut.cx + Px(ShortcutGap)) +
+            (item.strokeSample ? Px(StrokeSampleWidth + StrokeSampleGap) : item.aspectSample.x ? Px(32) : 0));
     }
 
     /// Draw a complete row within its native bounds.
@@ -152,41 +165,59 @@ struct MenuSession {
         if (!saved) return;
         IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
         FillRect(dc, &rect, background);
-        const auto paintRect = [&](RECT area, unsigned color) {
-            SetDCBrushColor(dc, GdiColor(color));
-            FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        };
-        const int center = (rect.top + rect.bottom) / 2;
         if (Separator(item)) {
-            paintRect({rect.left + Px(9), center, rect.right - Px(9), center + 1}, Border);
+            const int center = (rect.top + rect.bottom) / 2;
+            const RECT divider{rect.left + Px(12), center, rect.right - Px(12), center + 1};
+            SetDCBrushColor(dc, GdiColor(Border));
+            FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         } else {
             const bool available = item.enabled && !(draw.itemState & (ODS_DISABLED | ODS_GRAYED));
             const bool selected = available && (draw.itemState & ODS_SELECTED);
             if (selected) {
-                paintRect({rect.left + Px(3), rect.top + Px(2), rect.right - Px(3), rect.bottom - Px(2)}, Hover);
-                paintRect({rect.left + Px(3), rect.top + Px(6), rect.left + Px(5), rect.bottom - Px(6)}, Accent);
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+                SelectObject(dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(dc, GdiColor(MenuHover));
+                RoundRect(dc, rect.left + Px(4), rect.top + Px(2), rect.right - Px(4), rect.bottom - Px(2),
+                          Px(10), Px(10));
             }
-            if (item.checked) {
-                SelectObject(dc, GetStockObject(DC_PEN));
-                SetDCPenColor(dc, GdiColor(available ? Accent : DisabledText));
-                const int x = rect.left + Px(11);
-                const POINT tick[]{{x, center}, {x + Px(4), center + Px(4)}, {x + Px(10), center - Px(4)}};
-                Polyline(dc, tick, static_cast<int>(std::size(tick)));
-            }
-            SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, GdiColor(available ? Text : DisabledText));
-            RECT text{rect.left + Px(LabelInset), rect.top, rect.right - Px(TrailingInset), rect.bottom};
-            RECT keys = text;
+            const auto icon = item.checked ? ToolbarGlyph::Check : item.icon;
+            if (icon != ToolbarGlyph{}) {
+                RECT image{rect.left + Px(9), rect.top, rect.left + Px(29), rect.bottom};
+                SetTextColor(dc, GdiColor(!available ? Disabled : selected || item.checked ? AccentHover : Muted));
+                if (!DrawToolbarGlyph(dc, iconFont, icon, image) && item.checked) {
+                    SelectObject(dc, font);
+                    DrawTextW(dc, L"✓", 1, &image, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+                }
+            }
+            RECT title{rect.left + Px(LabelInset), rect.top, rect.right - Px(TrailingInset), rect.bottom};
+            if (item.strokeSample) {
+                const RECT sample{title.right - Px(StrokeSampleWidth), rect.top, title.right, rect.bottom};
+                DrawStrokeSample(dc, sample, *item.strokeSample, GdiColor(available ? AccentHover : Disabled), dpi);
+                title.right = sample.left - Px(StrokeSampleGap);
+            } else if (item.aspectSample.x) {
+                const auto ratio = item.aspectSample;
+                const int width = MulDiv(Px(22), ratio.x, std::max(ratio.x, ratio.y));
+                const int height = MulDiv(Px(22), ratio.y, std::max(ratio.x, ratio.y));
+                const int x = title.right - Px(11) - width / 2;
+                const int y = (rect.top + rect.bottom - height) / 2;
+                SetDCBrushColor(dc, GdiColor(available ? AccentHover : Disabled));
+                const RECT sample{x, y, x + width, y + height};
+                FrameRect(dc, &sample, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                title.right -= Px(32);
+            }
             if (!item.shortcut.empty()) {
+                SelectObject(dc, shortcutFont ? shortcutFont : font);
                 SIZE size{};
                 GetTextExtentPoint32W(dc, item.shortcut.data(), static_cast<int>(item.shortcut.size()), &size);
-                text.right -= size.cx + Px(ShortcutGap);
-                SetTextColor(dc, GdiColor(available ? Muted : DisabledText));
+                RECT keys{title.right - size.cx, title.top, title.right, title.bottom};
+                title.right = keys.left - Px(ShortcutGap);
+                SetTextColor(dc, GdiColor(available ? Muted : Disabled));
                 DrawTextW(dc, item.shortcut.c_str(), -1, &keys, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-                SetTextColor(dc, GdiColor(available ? Text : DisabledText));
             }
-            DrawTextW(dc, item.label.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, font);
+            SetTextColor(dc, GdiColor(available ? Text : Disabled));
+            DrawTextW(dc, item.label.c_str(), -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         RestoreDC(dc, saved);
     }
@@ -294,6 +325,22 @@ PointPx ContextMenuPoint(HWND window, LPARAM coordinates) noexcept {
 
 void InstallEditContextMenu(HWND edit) noexcept {
     if (edit) SetWindowSubclass(edit, EditMenuProc, 1, 0);
+}
+
+void DrawStrokeSample(HDC dc, RECT bounds, StrokePattern pattern, COLORREF color, unsigned dpi) {
+    const int weight = ToPixels(2, dpi);
+    const int y = (bounds.top + bounds.bottom - weight) / 2;
+    const int dash = pattern == StrokePattern::Solid ? static_cast<int>(bounds.right - bounds.left)
+        : ToPixels(pattern == StrokePattern::Dash ? 10 : 2, dpi);
+    const int gap = ToPixels(pattern == StrokePattern::Dash ? 5 : 4, dpi);
+    if (dash <= 0) return;
+    const auto old = SetDCBrushColor(dc, color);
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    for (LONG x = bounds.left; x < bounds.right; x += dash + gap) {
+        const RECT segment{x, y, std::min<LONG>(x + dash, bounds.right), y + weight};
+        FillRect(dc, &segment, brush);
+    }
+    SetDCBrushColor(dc, old);
 }
 
 }

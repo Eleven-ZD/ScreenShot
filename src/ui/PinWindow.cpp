@@ -28,11 +28,11 @@ constexpr UINT OpacityCommand = 200;
 }
 
 DocumentView PinAsset::View() const {
-    return {base, ImageBounds(base), annotations, mask};
+    return {base, ImageBounds(base), annotations, mask, appearance};
 }
 
 PinAsset RebasePinAsset(std::shared_ptr<const CpuImage> base, const DocumentView& view) {
-    PinAsset asset{std::move(base), {}, {}};
+    PinAsset asset{std::move(base), {}, {}, view.appearance};
     if (view.mask) asset.mask = std::make_shared<const SelectionMask>(view.mask->Rebase({view.crop.left, view.crop.top}));
     asset.annotations.reserve(view.annotations.size());
     for (const auto& annotation : view.annotations) {
@@ -85,10 +85,12 @@ HRESULT PinWindow::Show(PinAsset asset, PointPx anchor) {
     MONITORINFO monitor{sizeof(monitor)};
     GetMonitorInfoW(MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST), &monitor);
     const RectPx work{monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.right, monitor.rcWork.bottom};
-    zoom_ = std::clamp(std::min((work.Width() * 0.9f) / asset_.base->width,
-                               (work.Height() * 0.9f) / asset_.base->height), 0.10f, 1.0f);
-    const int width = std::max(1, static_cast<int>(std::lround(asset_.base->width * zoom_)));
-    const int height = std::max(1, static_cast<int>(std::lround(asset_.base->height * zoom_)));
+    const auto view = DisplayView();
+    const auto area = view.mask ? view.crop : DecoratedBounds(view.crop, view.appearance);
+    zoom_ = std::clamp(std::min((work.Width() * 0.9f) / area.Width(),
+                               (work.Height() * 0.9f) / area.Height()), 0.10f, 1.0f);
+    const int width = std::max(1, static_cast<int>(std::lround(area.Width() * zoom_)));
+    const int height = std::max(1, static_cast<int>(std::lround(area.Height() * zoom_)));
     const int x = std::clamp(anchor.x, work.left, std::max(work.left, work.right - width));
     const int y = std::clamp(anchor.y, work.top, std::max(work.top, work.bottom - height));
     WNDCLASSW windowClass{};
@@ -119,17 +121,26 @@ void PinWindow::SetOpacity(float opacity) {
     ScheduleDraw();
 }
 
+void PinWindow::SetBorder(ImageBorder border) {
+    if (border_ == border) return;
+    border_ = border;
+    SetZoom(zoom_);
+}
+
 void PinWindow::SetZoom(float zoom) {
     if (!window_ || !asset_.base) {
         return;
     }
-    const float maximum = std::min(4.0f, 16384.0f / std::max(asset_.base->width, asset_.base->height));
+    const auto view = DisplayView();
+    const auto area = view.mask ? view.crop : DecoratedBounds(view.crop, view.appearance);
+    const float maximum = std::min(4.0f, 16384.0f / std::max(area.Width(), area.Height()));
     zoom_ = std::clamp(zoom, 0.10f, maximum);
-    const auto extent = RotatedPinExtent({asset_.base->width, asset_.base->height}, rotation_);
+    const auto extent = RotatedPinExtent({area.Width(), area.Height()}, rotation_);
     const int width = std::max(1, static_cast<int>(std::lround(extent.x * zoom_)));
     const int height = std::max(1, static_cast<int>(std::lround(extent.y * zoom_)));
     SetWindowPos(window_, HWND_TOPMOST, 0, 0, width, height, SWP_NOMOVE | SWP_NOACTIVATE);
     ScheduleDraw();
+    if (passthrough_) SetPassthrough(true);
 }
 
 PinViewState PinWindow::ViewState() const noexcept {
@@ -150,12 +161,12 @@ HRESULT PinWindow::SetPassthrough(bool enabled) {
         }
         return S_OK;
     }
-    if (!window_ || passthrough_) return window_ ? S_OK : E_HANDLE;
+    if (!window_) return E_HANDLE;
     RECT rect{};
     GetClientRect(window_, &rect);
     if (!FitsImageLimits({0, 0, rect.right, rect.bottom})) return E_INVALIDARG;
     if (!graphics_.Post([weak = weak_from_this(), post = post_, revision, rotation = rotation_,
-                         view = View(), w = rect.right, h = rect.bottom](GraphicsDevice& graphics) {
+                         view = DisplayView(), w = rect.right, h = rect.bottom](GraphicsDevice& graphics) {
         try {
             graphics.Ensure();
             auto image = ImageRenderer(graphics).RenderSdr(view);
@@ -219,11 +230,12 @@ HRESULT PinWindow::PublishPassthrough(const CpuImage& image, uint64_t revision) 
         DestroyWindow(target);
         return E_FAIL;
     }
+    const bool first = !passthrough_;
     if (passthrough_) DestroyWindow(passthrough_);
     passthrough_ = target;
     if (visible_) ShowWindow(target, SW_SHOWNOACTIVATE);
     ShowWindow(window_, SW_HIDE);
-    notice_(L"贴图已启用鼠标穿透。可从托盘退出穿透。");
+    if (first) notice_(L"贴图已启用鼠标穿透。可从托盘退出穿透。");
     return S_OK;
 }
 
@@ -258,6 +270,12 @@ void PinWindow::Refresh() { ScheduleDraw(); }
 
 DocumentView PinWindow::View() const { return asset_.View(); }
 
+DocumentView PinWindow::DisplayView() const {
+    auto view = View();
+    if (view.appearance.border == ImageBorder::None) view.appearance.border = border_;
+    return view;
+}
+
 PointPx PinWindow::Position() const noexcept {
     RECT window{};
     GetWindowRect(window_, &window);
@@ -276,7 +294,7 @@ void PinWindow::ScheduleDraw() {
     const auto state = state_;
     {
         const std::scoped_lock lock(state->mutex);
-        state->latest = RenderState::Request{asset_.View(), window_, static_cast<UINT>(bounds.right),
+        state->latest = RenderState::Request{DisplayView(), window_, static_cast<UINT>(bounds.right),
                                              static_cast<UINT>(bounds.bottom), opacity_, rotation_};
         if (state->queued) {
             return;
@@ -303,7 +321,7 @@ void PinWindow::ScheduleDraw() {
                 drawing->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr,
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), request->opacity), nullptr);
             }
-            const auto area = request->view.crop;
+            const auto area = request->view.mask ? request->view.crop : DecoratedBounds(request->view.crop, request->view.appearance);
             const auto extent = RotatedPinExtent({area.Width(), area.Height()}, request->rotation);
             drawing->SetTransform(PinRotation(area, request->rotation) * D2D1::Matrix3x2F::Scale(
                 static_cast<float>(request->width) / extent.x, static_cast<float>(request->height) / extent.y));

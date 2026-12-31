@@ -21,7 +21,8 @@ using Clock = std::chrono::steady_clock;
 
 struct DisplayColor {
     bool hdr{};
-    float peakNits{1000.0f};
+    float sdrWhiteNits{80.0f};
+    HMONITOR monitor{};
 };
 
 struct FrameSignal {
@@ -76,6 +77,32 @@ struct ActiveCapture {
     GraphicsCaptureItem::Closed_revoker closedToken;
 };
 
+float ReadSdrWhite(const wchar_t* displayName) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT pathCount{}, modeCount{};
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) break;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        const auto result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                                               &modeCount, modes.data(), nullptr);
+        if (result == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (result != ERROR_SUCCESS) break;
+        for (const auto& path : std::span(paths).first(pathCount)) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                                                    path.sourceInfo.adapterId, path.sourceInfo.id}};
+            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+                CompareStringOrdinal(source.viewGdiDeviceName, -1, displayName, -1, TRUE) != CSTR_EQUAL) continue;
+            DISPLAYCONFIG_SDR_WHITE_LEVEL white{{DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white),
+                                                path.targetInfo.adapterId, path.targetInfo.id}};
+            if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel) {
+                return static_cast<float>(white.SDRWhiteLevel) * (80.0f / 1000.0f);
+            }
+        }
+        break;
+    }
+    return 80.0f;
+}
+
 DisplayColor ReadDisplayColor(IDXGIFactory2* factory, HMONITOR monitor) {
     if (!monitor) {
         return {};
@@ -93,8 +120,8 @@ DisplayColor ReadDisplayColor(IDXGIFactory2* factory, HMONITOR monitor) {
             if (const auto extended = output.try_as<IDXGIOutput6>()) {
                 DXGI_OUTPUT_DESC1 description{};
                 if (SUCCEEDED(extended->GetDesc1(&description)) && description.Monitor == monitor) {
-                    return {description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-                            description.MaxLuminance > 0 ? description.MaxLuminance : 1000.0f};
+                    const bool hdr = description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    return {hdr, hdr ? ReadSdrWhite(description.DeviceName) : 80.0f, monitor};
                 }
             }
         }
@@ -135,7 +162,8 @@ Result<CapturedTile> ReceiveTile(GraphicsDevice& graphics, ActiveCapture& active
             graphics.immediate->CopySubresourceRegion(owned.get(), 0, 0, 0, 0, source.get(), 0, &region);
             const auto time = frame.SystemRelativeTime().count();
             frame.Close();
-            return CapturedTile{active.bounds, std::move(owned), description.Format, active.color.peakNits, time};
+            return CapturedTile{active.bounds, std::move(owned), description.Format,
+                                active.color.sdrWhiteNits, time, active.color.monitor};
         }
         WaitForSingleObject(active.signal->event.get(), 20);
     }
@@ -327,7 +355,7 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
             const auto timestamp = frame.SystemRelativeTime().count();
             frame.Close();
             onFrame(device, {id, generation, {{0, 0, crop.Width(), crop.Height()}, std::move(copy), desc.Format,
-                                     active->color.peakNits, timestamp}});
+                                     active->color.sdrWhiteNits, timestamp, active->color.monitor}});
         } catch (const winrt::hresult_error& error) { Finish(error.code()); }
           catch (...) { Finish(E_FAIL); }
     }

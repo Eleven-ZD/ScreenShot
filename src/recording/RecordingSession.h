@@ -3,6 +3,7 @@
 #include "recording/Mp4Writer.h"
 #include "recording/WasapiCapture.h"
 
+#include <atomic>
 #include <deque>
 
 namespace screenshot {
@@ -22,6 +23,9 @@ public:
     explicit RecordingSession(RecordingOptions options);
     HRESULT Receive(CpuImage pixels, int64_t timestamp);
     HRESULT Pump(int64_t now);
+    void SetPaused(bool paused, int64_t now);
+    void SetMuted(bool muted) noexcept { muted_ = muted; }
+    bool Paused() const noexcept { return pausedAt_ != 0; }
     Result<RecordingArtifact> Stop(int64_t now);
     ~RecordingSession();
 
@@ -29,6 +33,7 @@ private:
     void StartAudio();
     HRESULT WriteAudioThrough(int64_t videoTime);
     void AddAudio(AudioChunk chunk);
+    int64_t ActiveTime(int64_t now) const noexcept;
     RecordingOptions options_;
     RecordingClock clock_;
     Mp4Writer writer_;
@@ -39,10 +44,13 @@ private:
     std::mutex audioLock_;
     std::deque<AudioChunk> audio_;
     int64_t origin_{};
+    int64_t pausedAt_{};
+    int64_t pausedDuration_{};
     uint64_t videoFrame_{};
     int64_t audioFrame_{};
     HRESULT failure_{S_OK};
     bool audioLost_{};
+    std::atomic_bool muted_{};
     bool stopping_{};
 };
 

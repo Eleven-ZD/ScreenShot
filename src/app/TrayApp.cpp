@@ -62,7 +62,7 @@ int TrayApp::Run(HINSTANCE instance, bool portable, bool measure) {
         return 0;
     }
 
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     lastForeground_ = GetForegroundWindow();
     settingsPath_ = ResolveSettingsPath(portable);
@@ -89,7 +89,23 @@ int TrayApp::Run(HINSTANCE instance, bool portable, bool measure) {
         instance_, window_, measure,
         [this](std::function<void()> action) { return Post(std::move(action)); },
         [this](const std::wstring& message) { Notify(message); },
-        [this] { return settings_; });
+        [this] { return settings_; },
+        [this](bool enabled) {
+            auto requested = settings_;
+            requested.copyRecognizedTextDirectly = enabled;
+            if (FAILED(SaveSettings(settingsPath_, requested))) return false;
+            settings_ = std::move(requested);
+            if (settingsWindow_) settingsWindow_->SyncRecognitionCopy(enabled);
+            return true;
+        },
+        [this](std::optional<CaptureAppearance> appearance) {
+            auto requested = settings_;
+            requested.captureAppearance = appearance;
+            if (FAILED(SaveSettings(settingsPath_, requested))) return false;
+            settings_ = std::move(requested);
+            if (settingsWindow_) settingsWindow_->SyncCaptureAppearance(appearance);
+            return true;
+        });
     AddTrayIcon();
     if (RegisterHotKey(window_, 1, settings_.captureHotkey.modifiers | MOD_NOREPEAT,
                        settings_.captureHotkey.virtualKey)) {
@@ -265,7 +281,9 @@ SettingsSaveResult TrayApp::ApplySettings(Settings requested) {
         }
         hotkeyId_ = newId;
     }
+    const bool pinBorderChanged = settings_.pinBorder != requested.pinBorder;
     settings_ = std::move(requested);
+    if (capture_ && pinBorderChanged) capture_->SetPinBorder(settings_.pinBorder);
     return SettingsSaveResult::Saved;
 }
 

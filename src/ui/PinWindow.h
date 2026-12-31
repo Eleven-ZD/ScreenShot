@@ -9,6 +9,7 @@ struct PinAsset {
     std::shared_ptr<const CpuImage> base;
     std::vector<std::shared_ptr<const Annotation>> annotations;
     std::shared_ptr<const SelectionMask> mask;
+    CaptureAppearance appearance{};
 
     DocumentView View() const;
 };
@@ -41,6 +42,7 @@ public:
     void ReplaceAsset(PinAsset asset);
     void SetUndoApplyAvailable(bool available) noexcept { undoApplyAvailable_ = available; }
     void SetOpacity(float opacity);
+    void SetBorder(ImageBorder border);
     void SetZoom(float zoom);
     void RotateBy(int quarterTurns);
     HRESULT SetPassthrough(bool enabled);
@@ -62,6 +64,7 @@ private:
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void Menu(PointPx anchor);
     void ScheduleDraw();
+    DocumentView DisplayView() const;
     HRESULT PublishPassthrough(const CpuImage& pixels, uint64_t revision);
 
     HINSTANCE instance_;
@@ -77,6 +80,7 @@ private:
     PinAsset asset_;
     float opacity_{1};
     float zoom_{1};
+    ImageBorder border_{ImageBorder::Blue};
     bool undoApplyAvailable_{};
     bool visible_{true};
 };

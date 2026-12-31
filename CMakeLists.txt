@@ -70,6 +70,12 @@ target_link_options(ScreenshotTool PRIVATE /MANIFEST:NO)
 
 include(cmake/Phase2Dependencies.cmake)
 
+add_custom_command(TARGET ScreenshotTool POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ScreenshotTool>/licenses"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/app/assets/lucide/LICENSE"
+        "$<TARGET_FILE_DIR:ScreenshotTool>/licenses/lucide.txt"
+    VERBATIM)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(Phase1Tests tests/Phase1Tests.cpp)

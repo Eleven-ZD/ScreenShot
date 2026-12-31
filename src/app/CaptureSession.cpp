@@ -30,7 +30,7 @@ std::optional<EditorAction> CaptureShortcut(UINT key, bool shift) noexcept {
     case 'C': return EditorAction::Copy;
     case 'S': return shift ? EditorAction::QuickSave : EditorAction::Save;
     case 'O': if (shift) return EditorAction::Recognize; break;
-    case 'T': if (shift) return EditorAction::RecognizeCopy; break;
+    case 'T': return shift ? EditorAction::RecognizeCopy : EditorAction::Pin;
     }
     return {};
 }
@@ -111,6 +111,43 @@ RectPx ResizeCrop(RectPx crop, PointPx delta, RectPx bounds, unsigned edges) {
     if (edges & ResizeTop) crop.top = std::clamp(crop.top + delta.y, bounds.top, crop.bottom - 1);
     if (edges & ResizeBottom) crop.bottom = std::clamp(crop.bottom + delta.y, crop.top + 1, bounds.bottom);
     return crop;
+}
+
+PointPx AspectSize(double preferredWidth, PointPx limit, PointPx aspect) {
+    const double ratio = static_cast<double>(aspect.x) / aspect.y;
+    const double width = std::min({preferredWidth, static_cast<double>(limit.x), limit.y * ratio});
+    return {std::clamp(static_cast<int>(std::lround(width)), 1, limit.x),
+            std::clamp(static_cast<int>(std::lround(width / ratio)), 1, limit.y)};
+}
+
+RectPx FitCropAspect(RectPx crop, PointPx aspect) {
+    if (crop.Empty() || !aspect.x) return crop;
+    const auto size = AspectSize(crop.Width(), {crop.Width(), crop.Height()}, aspect);
+    const int x = crop.left + (crop.Width() - size.x) / 2;
+    const int y = crop.top + (crop.Height() - size.y) / 2;
+    return {x, y, x + size.x, y + size.y};
+}
+
+RectPx ResizeCropWithAspect(RectPx crop, PointPx delta, RectPx bounds, unsigned edges, PointPx aspect) {
+    const auto target = ResizeCrop(crop, delta, bounds, edges);
+    if (!aspect.x || target == crop) return target;
+    const bool left = (edges & ResizeLeft) != 0;
+    const bool top = (edges & ResizeTop) != 0;
+    const bool horizontal = (edges & (ResizeLeft | ResizeRight)) != 0;
+    const bool vertical = (edges & (ResizeTop | ResizeBottom)) != 0;
+    const int fixedX = left ? crop.right : crop.left;
+    const int fixedY = top ? crop.bottom : crop.top;
+    const double ratio = static_cast<double>(aspect.x) / aspect.y;
+    const bool widthDriven = horizontal && (!vertical ||
+        std::abs(target.Width() - crop.Width()) >= std::abs(target.Height() - crop.Height()) * ratio);
+    const auto size = AspectSize(widthDriven ? target.Width() : target.Height() * ratio,
+        {horizontal ? (left ? fixedX - bounds.left : bounds.right - fixedX) : bounds.Width(),
+         vertical ? (top ? fixedY - bounds.top : bounds.bottom - fixedY) : bounds.Height()}, aspect);
+    const int x = horizontal ? (left ? fixedX - size.x : fixedX) :
+        std::clamp(crop.left + (crop.Width() - size.x) / 2, bounds.left, bounds.right - size.x);
+    const int y = vertical ? (top ? fixedY - size.y : fixedY) :
+        std::clamp(crop.top + (crop.Height() - size.y) / 2, bounds.top, bounds.bottom - size.y);
+    return {x, y, x + size.x, y + size.y};
 }
 
 struct SaveTarget {
@@ -220,9 +257,12 @@ private:
 
 CaptureSession::CaptureSession(HINSTANCE instance, HWND owner, bool measure, UiPost post,
                                std::function<void(const std::wstring&)> notice,
-                               std::function<Settings()> settings)
+                               std::function<Settings()> settings, std::function<bool(bool)> setRecognitionCopy,
+                               std::function<bool(std::optional<CaptureAppearance>)> saveCaptureAppearance)
     : instance_(instance), owner_(owner), measure_(measure), post_(std::move(post)),
-      notice_(std::move(notice)), settings_(std::move(settings)), io_(std::make_unique<IoWorker>()) {}
+      notice_(std::move(notice)), settings_(std::move(settings)), setRecognitionCopy_(std::move(setRecognitionCopy)),
+      saveCaptureAppearance_(std::move(saveCaptureAppearance)),
+      io_(std::make_unique<IoWorker>()) {}
 
 CaptureSession::~CaptureSession() {
     KillTimer(owner_, ClipboardTimer);
@@ -257,6 +297,7 @@ void CaptureSession::Start(CaptureCommand command, HWND activeWindow) {
         return;
     }
     preferences_ = settings_();
+    appearance_ = preferences_.captureAppearance.value_or(CaptureAppearance{});
     selection_.Reset(preferences_.selectionMode);
     topology_ = ReadDesktopTopology();
     if (topology_.monitors.empty()) {
@@ -314,6 +355,7 @@ void CaptureSession::Start(CaptureCommand command, HWND activeWindow) {
             } else if (command != CaptureCommand::Region && command != CaptureCommand::RegionCopy) {
                 initial.emplace(DocumentView{source, ImageBounds(source), {}});
             }
+            confirmInitialCapture_ = initial.has_value();
             ShowSource(std::move(source), origin, std::move(initial));
         });
     });
@@ -342,7 +384,10 @@ void CaptureSession::ShowSource(ImageSource source, PointPx screenOrigin, std::o
         return;
     }
     toolbar_ = std::make_unique<AnnotationToolbar>(instance_, owner_, [this, id](EditorAction action) {
-        post_([this, id, action] { if (AcceptsResult(id)) Edit(action); });
+        post_([this, id, action] {
+            if (!AcceptsResult(id)) return;
+            Edit(tool_ && ActiveTool(tool_) == action ? EditorAction::Select : action);
+        });
     }, [this, id](EditorAction action, AnnotationParameters parameters, bool preview) {
         post_([this, id, action, parameters, preview] {
             if (AcceptsResult(id)) ApplyParameters(action, parameters, preview);
@@ -354,12 +399,16 @@ void CaptureSession::ShowSource(ImageSource source, PointPx screenOrigin, std::o
         return overlay_->MenuOwner();
     }, [this, id] {
         if (AcceptsResult(id)) Refresh();
+    }, [this, id](CaptureOption option, unsigned choice, bool preview) {
+        post_([this, id, option, choice, preview] { if (AcceptsResult(id)) ApplyCaptureOption(option, choice, preview); });
     });
     state_ = State::Selecting;
     if (resume && document_) {
         crop_ = document_->Freeze().crop;
         state_ = State::Editing;
     } else if (initial) {
+        if (!editingPin_.expired()) appearance_ = initial->appearance;
+        aspect_ = 0;
         BeginEdit(initial->crop, initial->mask, std::move(initial->annotations));
     } else if (selection_.Mode() == SelectionMode::Rectangle) {
         Snap(cursor_);
@@ -389,6 +438,7 @@ void CaptureSession::OnPresented(uint64_t id, HRESULT result, int64_t timestamp)
     if (measure_ && timing_.hotkey) {
         metrics_.Record(timing_);
     }
+    if (std::exchange(confirmInitialCapture_, false) && document_) RunAfterCaptureAction();
 }
 
 void CaptureSession::Cancel() noexcept {
@@ -407,6 +457,9 @@ void CaptureSession::Cancel() noexcept {
     toolbar_.reset();
     overlay_.reset();
     document_.reset();
+    appearance_ = {};
+    savedAppearance_ = {};
+    aspect_ = 0;
     editingPin_.reset();
     source_ = {};
     topology_ = {};
@@ -415,6 +468,7 @@ void CaptureSession::Cancel() noexcept {
     selectingGesture_ = false;
     rememberRegion_ = false;
     copyOnConfirm_ = false;
+    confirmInitialCapture_ = false;
     colorFormat_ = ColorValueFormat::Hex;
     nudgingAnnotation_ = false;
     nudgeStart_.reset();
@@ -427,6 +481,7 @@ void CaptureSession::Cancel() noexcept {
     hitRequest_.reset();
     drag_ = Drag::None;
     tool_.reset();
+    toolWheelDelta_ = 0;
     draft_.reset();
     beforeDrag_.reset();
     selected_.reset();
@@ -457,6 +512,10 @@ unsigned CaptureSession::HitCropEdges() const noexcept {
 
 void CaptureSession::Interact(const OverlayEvent& event) {
     if (toolbar_ && toolbar_->MenuOpen()) return;
+    if (toolbar_ && (event.kind == OverlayEventKind::Press || event.kind == OverlayEventKind::DoubleClick ||
+                    event.kind == OverlayEventKind::ContextMenu)) {
+        toolbar_->CloseAdjustment();
+    }
     if (!busy_ && (event.kind == OverlayEventKind::Press || event.kind == OverlayEventKind::DoubleClick ||
                    event.kind == OverlayEventKind::Move || event.kind == OverlayEventKind::Release)) {
         cursorScreen_ = event.position;
@@ -506,6 +565,14 @@ void CaptureSession::Interact(const OverlayEvent& event) {
     case OverlayEventKind::Move:
         if (!busy_) Move(point, event.shift);
         break;
+    case OverlayEventKind::Wheel:
+        if (tool_ && document_ && !busy_ && drag_ == Drag::None && crop_.Contains(point) &&
+            (!document_->Mask() || document_->Mask()->Contains(point))) {
+            const int accumulated = toolWheelDelta_ + event.wheelDelta;
+            toolWheelDelta_ = accumulated % WHEEL_DELTA;
+            AdjustToolSize(accumulated / WHEEL_DELTA);
+        }
+        break;
     case OverlayEventKind::Release:
         if (!busy_) Release(point, event.shift);
         break;
@@ -530,7 +597,8 @@ void CaptureSession::CancelDrag() {
 
 /// Confirm when the current version would be lost.
 bool CaptureSession::ConfirmDiscard(const wchar_t* message) {
-    if (!document_ || document_->Revision() == savedRevision_) return true;
+    if (!document_ || (document_->Revision() == savedRevision_ &&
+            (document_->Mask() || appearance_ == savedAppearance_))) return true;
     const auto expected = sessionId_;
     const HWND active = GetForegroundWindow();
     const HWND parent = GetWindowThreadProcessId(active, nullptr) == GetCurrentThreadId() ? active : owner_;
@@ -559,7 +627,7 @@ void CaptureSession::ShowEditMenu(const OverlayEvent& event, PointPx imagePoint)
             anchor.x = std::clamp(anchor.x, static_cast<int>(info.rcWork.left), static_cast<int>(info.rcWork.right - 1));
             anchor.y = std::clamp(anchor.y, static_cast<int>(info.rcWork.top), static_cast<int>(info.rcWork.bottom - 1));
         }
-    } else {
+    } else if (!inlineRecognition_) {
         cursorScreen_ = event.position;
         cursor_ = imagePoint;
         const auto previous = selected_;
@@ -573,13 +641,32 @@ void CaptureSession::ShowEditMenu(const OverlayEvent& event, PointPx imagePoint)
         if (selected_ != previous || tool_ != previousTool) RefreshToolbar();
         Refresh();
     }
-    const auto selected = SelectedAnnotation();
     const auto id = [](EditorAction action) { return static_cast<UINT>(action) + 1; };
+    const auto show = [&](std::span<const ContextMenuItem> items) {
+        const auto expected = sessionId_;
+        busy_ = true;
+        const auto command = ShowContextMenu(event.window, anchor, items);
+        if (!AcceptsResult(expected)) return;
+        busy_ = false;
+        if (command) Edit(static_cast<EditorAction>(command - 1));
+        else FocusEditor();
+    };
+    if (inlineRecognition_) {
+        const ContextMenuItem items[]{
+            {id(EditorAction::CopyRecognizedText), textAnchor_ ? L"复制选中文字" : L"复制全部文字", L"Ctrl+C / Enter"},
+            {id(EditorAction::SelectRecognizedText), L"全选文字", L"Ctrl+A"},
+            {id(EditorAction::ViewRecognizedText), L"查看全文"}, {},
+            {id(EditorAction::ExitRecognition), L"返回标注", L"Esc"}
+        };
+        show(items);
+        return;
+    }
+    const auto selected = SelectedAnnotation();
     std::vector<ContextMenuItem> items{
         {id(EditorAction::Copy), preferences_.keepEditingAfterOutput ? L"复制并继续编辑" : L"复制并结束截图", L"Ctrl+C / Enter"},
         {id(EditorAction::Save), L"另存为", L"Ctrl+S"},
         {id(EditorAction::QuickSave), L"快速保存", L"Ctrl+Shift+S"},
-        {id(EditorAction::Pin), editingPin_.expired() ? L"贴图" : L"应用到贴图"},
+        {id(EditorAction::Pin), editingPin_.expired() ? L"贴图" : L"应用到贴图", L"Ctrl+T"},
         {},
         {id(EditorAction::Undo), L"撤销", L"Ctrl+Z", document_->CanUndo()},
         {id(EditorAction::Redo), L"重做", L"Ctrl+Shift+Z", document_->CanRedo()},
@@ -597,13 +684,7 @@ void CaptureSession::ShowEditMenu(const OverlayEvent& event, PointPx imagePoint)
     if (recognitionPending_) items.emplace_back(id(EditorAction::CancelRecognition), L"取消识别");
     items.emplace_back();
     items.emplace_back(id(EditorAction::Close), L"关闭截图");
-    const auto expected = sessionId_;
-    busy_ = true;
-    const auto command = ShowContextMenu(event.window, anchor, items);
-    if (!AcceptsResult(expected)) return;
-    busy_ = false;
-    if (command) Edit(static_cast<EditorAction>(command - 1));
-    else FocusEditor();
+    show(items);
 }
 
 /// Start the gesture picked by the current tool and the pointer's modifier state.
@@ -704,7 +785,8 @@ void CaptureSession::Move(PointPx point, bool constrainShape) {
         crop_ = MoveCrop(startingCrop_, delta, bounds);
         break;
     case Drag::ResizeCrop:
-        crop_ = ResizeCrop(startingCrop_, delta, bounds, edges_);
+        crop_ = ResizeCropWithAspect(startingCrop_, delta, bounds, edges_, CaptureAspects[aspect_]);
+        if (!FitsImageLimits(DecoratedBounds(crop_, appearance_))) crop_ = startingCrop_;
         break;
     case Drag::Shape:
         if (draft_ && (draft_->tool == AnnotationTool::Pen || draft_->tool == AnnotationTool::Highlighter)) {
@@ -821,6 +903,7 @@ void CaptureSession::BeginEdit(RectPx crop, std::shared_ptr<const SelectionMask>
     }
     document_ = std::make_unique<AnnotationDocument>(source_, crop, std::move(mask), std::move(initial));
     savedRevision_ = document_->Revision();
+    savedAppearance_ = appearance_;
     editorStatus_.clear();
     crop_ = crop;
     state_ = State::Editing;
@@ -838,16 +921,31 @@ void CaptureSession::ConfirmRegion(RectPx crop, std::shared_ptr<const SelectionM
     if (!document_) return;
     if (action) Edit(*action);
     else if (copyOnConfirm_) Edit(EditorAction::Copy);
-    else if (preferences_.afterCapture == AfterCaptureMode::ChooseAction) ShowAfterCaptureMenu();
+    else RunAfterCaptureAction();
+}
+
+void CaptureSession::RunAfterCaptureAction() {
+    switch (preferences_.afterCapture) {
+    case AfterCaptureMode::Editor: break;
+    case AfterCaptureMode::ChooseAction: ShowAfterCaptureMenu(); break;
+    case AfterCaptureMode::Copy: Edit(EditorAction::Copy); break;
+    case AfterCaptureMode::QuickSave: Edit(EditorAction::QuickSave); break;
+    case AfterCaptureMode::Pin: Edit(EditorAction::Pin); break;
+    }
 }
 
 /// Run an output through the same editor command path used by the toolbar.
 void CaptureSession::ShowAfterCaptureMenu() {
     if (!toolbar_) return;
+    const auto id = [](EditorAction action) { return static_cast<UINT>(action) + 1; };
     const ContextMenuItem items[]{
-        {1, L"复制"}, {2, L"另存为…"}, {3, L"快速保存"}, {4, L"贴图"}, {}, {5, L"继续编辑"}
+        {id(EditorAction::Copy), L"复制截图", L"Ctrl+C"},
+        {id(EditorAction::Save), L"另存为…", L"Ctrl+S"},
+        {id(EditorAction::QuickSave), L"快速保存", L"Ctrl+Shift+S"},
+        {id(EditorAction::Pin), L"贴图到屏幕", L"Ctrl+T"}, {},
+        {id(EditorAction::Recognize), L"识别文字", L"Ctrl+Shift+O"},
+        {id(EditorAction::Select), L"继续标注"}
     };
-    constexpr EditorAction outputs[]{EditorAction::Copy, EditorAction::Save, EditorAction::QuickSave, EditorAction::Pin};
     const auto bounds = toolbar_->ScreenBounds();
     const auto cursor = CursorPosition();
     const auto foreground = GetForegroundWindow();
@@ -858,7 +956,7 @@ void CaptureSession::ShowAfterCaptureMenu() {
     const auto command = ShowContextMenu(parent, anchor, items, {TPM_RIGHTALIGN | TPM_VERTICAL, bounds});
     if (!AcceptsResult(expected)) return;
     busy_ = false;
-    if (command >= 1 && command <= std::size(outputs)) Edit(outputs[command - 1]);
+    if (command) Edit(static_cast<EditorAction>(command - 1));
     else FocusEditor();
 }
 
@@ -868,6 +966,7 @@ void CaptureSession::Reselect() {
     CancelRecognition();
     toolbar_->Close();
     document_.reset();
+    aspect_ = 0;
     draft_.reset();
     beforeDrag_.reset();
     tool_.reset();
@@ -911,7 +1010,7 @@ void CaptureSession::RefreshToolbar() {
             toolbar_->SetParameters(EditorAction::Select);
         }
         toolbar_->Show(Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y),
-                       !editingPin_.expired(), preferences_.keepEditingAfterOutput);
+                       !editingPin_.expired(), preferences_.keepEditingAfterOutput, inlineRecognition_ != nullptr);
         toolbar_->KeepAbove(overlay_->Windows());
     }
 }
@@ -956,8 +1055,11 @@ void CaptureSession::Refresh() {
     }
     state.showHints = preferences_.showHints;
     state.status = editorStatus_;
+    state.statusHighlighted = !editorStatus_.empty();
     if (state.status.empty() && preferences_.showHints) {
-        if (copyOnConfirm_ && !document_) {
+        if (inlineRecognition_) {
+            state.status = L"拖动选择文字 · Ctrl+C 复制 · Ctrl+A 全选 · Esc 返回标注";
+        } else if (copyOnConfirm_ && !document_) {
             state.status = selection_.Mode() == SelectionMode::Rectangle
                 ? L"截图并复制 · 框选区域或点击高亮窗口" : L"截图并复制 · 完成选区后按 Enter";
         } else if (drag_ == Drag::MoveCrop || drag_ == Drag::ResizeCrop) {
@@ -969,15 +1071,22 @@ void CaptureSession::Refresh() {
             if (*tool_ == AnnotationTool::Rectangle || *tool_ == AnnotationTool::Ellipse || *tool_ == AnnotationTool::Arrow) {
                 state.status += L" · Shift 对齐";
             }
+            state.status += L" · 滚轮或 [ / ] 调大小";
             if (!document_->Mask()) state.status += L" · 空格+拖动选区";
         }
     }
     if (toolbar_) {
         toolbar_->SetHistoryAvailability(document_ && document_->CanUndo(), document_ && document_->CanRedo());
         toolbar_->SetRecognitionPending(recognitionPending_);
-        if (document_) toolbar_->FollowSelection(Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y));
+        if (document_) {
+            const auto world = Offset(ScaleBounds(crop_, viewScale_), origin_.x, origin_.y);
+            toolbar_->FollowSelection(world);
+            toolbar_->ShowCaptureOptions(document_->Mask() || inlineRecognition_ ? RectPx{} : world,
+                {crop_.Width(), crop_.Height()}, appearance_, aspect_, preferences_.captureAppearance.has_value());
+        }
         state.toolbarScreen = toolbar_->ScreenBounds();
-        state.auxiliaryToolbarScreens = toolbar_->AuxiliaryBounds();
+        state.captureOptionsScreen = toolbar_->CaptureOptionsBounds();
+        state.adjustmentScreen = toolbar_->AdjustmentBounds();
     }
     if (!document_) {
         state.mode = selection_.Mode();
@@ -990,6 +1099,7 @@ void CaptureSession::Refresh() {
     if (document_) {
         state.document = document_->Freeze();
         state.document->crop = crop_;
+        state.document->appearance = appearance_;
         const bool rectangular = !state.document->mask;
         state.showHandles = rectangular && !tool_ && !inlineRecognition_;
         state.magnifier = preferences_.showMagnifier && rectangular && drag_ == Drag::ResizeCrop;
@@ -1026,10 +1136,12 @@ void CaptureSession::Refresh() {
         state.status = L"方向键移动 · Shift+方向键缩放 · Ctrl 加快";
     }
     const auto* mask = document_ ? document_->Mask() : nullptr;
+    state.dimOutsideSelection = !state.selection.Empty() &&
+        (document_ || drag_ == Drag::NewSelection || state.mask);
     const bool inside = crop_.Contains(cursor_) && (!mask || mask->Contains(cursor_));
     const bool movableMark = !busy_ && drag_ == Drag::None && !tool_ && inside && mask &&
         state.document && HitAnnotation(*state.document, cursor_);
-    overlay_->SetPointer(inlineRecognition_ && !busy_ ? inside ? IDC_IBEAM : IDC_ARROW
+    overlay_->SetPointer(inlineRecognition_ && !busy_ ? (hoveredWord_ || draggingText_ ? IDC_IBEAM : IDC_ARROW)
                         : movableMark ? IDC_SIZEALL : CursorShape(inside, state.hotEdges));
     if (!state.selection.Empty()) {
         const auto screen = Offset(ScaleBounds(state.selection, viewScale_), origin_.x, origin_.y);
@@ -1072,8 +1184,10 @@ bool CaptureSession::Nudge(UINT key, bool control, bool shift) {
         }
         return true;
     }
-    const auto updated = NudgeCrop(crop_, delta, ImageBounds(source_), shift);
-    if (updated != crop_) {
+    const auto bounds = ImageBounds(source_);
+    const auto updated = shift && aspect_ ? ResizeCropWithAspect(crop_, delta, bounds,
+        delta.x ? ResizeRight : ResizeBottom, CaptureAspects[aspect_]) : NudgeCrop(crop_, delta, bounds, shift);
+    if (updated != crop_ && FitsImageLimits(DecoratedBounds(updated, appearance_))) {
         if (!nudgeStart_) nudgeStart_ = crop_;
         nudgeKeys_ |= 1u << (key - VK_LEFT);
         crop_ = updated;
@@ -1100,12 +1214,13 @@ void CaptureSession::CommitNudge() {
 
 void CaptureSession::Key(UINT key, bool control, bool shift, bool alt) {
     if (toolbar_ && toolbar_->TextOpen()) return;
+    if (!busy_ && !control && !shift && !alt && toolbar_ && toolbar_->AdjustmentKey(key)) {
+        Refresh();
+        return;
+    }
     if (key == VK_ESCAPE && !busy_) {
         if (inlineRecognition_) {
-            ClearInlineRecognition();
-            editorStatus_.clear();
-            RefreshToolbar();
-            Refresh();
+            Edit(EditorAction::ExitRecognition);
         } else if (nudgingAnnotation_) {
             draft_.reset();
             nudgingAnnotation_ = false;
@@ -1137,14 +1252,15 @@ void CaptureSession::Key(UINT key, bool control, bool shift, bool alt) {
         return;
     }
     if (alt) return;
-    if (inlineRecognition_ && control && (key == 'A' || key == 'C')) {
-        if (key == 'C') CopyRecognizedSelection();
-        else if (!inlineRecognition_->locations.empty()) {
-            textAnchor_ = 0;
-            textEnd_ = inlineRecognition_->locations.size() - 1;
-            Refresh();
+    if (inlineRecognition_) {
+        if (control && key == 'A') {
+            Edit(EditorAction::SelectRecognizedText);
+            return;
         }
-        return;
+        if ((control && key == 'C') || key == VK_RETURN) {
+            Edit(EditorAction::CopyRecognizedText);
+            return;
+        }
     }
     if (!control && !shift && (key == 'W' || key == 'A' || key == 'S' || key == 'D')) {
         const auto point = CursorPosition();
@@ -1204,6 +1320,9 @@ void CaptureSession::Key(UINT key, bool control, bool shift, bool alt) {
     }
     if (!control) {
         switch (key) {
+        case VK_OEM_4: if (!shift) AdjustToolSize(-1); return;
+        case VK_OEM_6: if (!shift) AdjustToolSize(1); return;
+        case VK_TAB: if (!inlineRecognition_ && !shift) Edit(EditorAction::Select); return;
         case 'V': Edit(EditorAction::Select); return;
         case 'R': Edit(EditorAction::Rectangle); return;
         case 'E': Edit(EditorAction::Ellipse); return;
@@ -1233,16 +1352,19 @@ void CaptureSession::Edit(EditorAction action) {
         }
         return;
     }
+    if (toolbar_) toolbar_->CloseAdjustment();
     CommitNudge();
     const auto previousTool = tool_;
     parameterPreview_.reset();
     if (recognitionPending_ && action <= EditorAction::Mosaic) CancelRecognition();
-    if (inlineRecognition_) {
+    const bool readingAction = action >= EditorAction::CopyRecognizedText && action <= EditorAction::ExitRecognition;
+    if (readingAction && !inlineRecognition_) return;
+    if (!recognitionPending_) editorStatus_.clear();
+    if (!readingAction && inlineRecognition_) {
         ClearInlineRecognition();
         RefreshToolbar();
         Refresh();
     }
-    if (!recognitionPending_) editorStatus_.clear();
     switch (action) {
     case EditorAction::Select: tool_.reset(); break;
     case EditorAction::Rectangle: tool_ = AnnotationTool::Rectangle; break;
@@ -1282,6 +1404,25 @@ void CaptureSession::Edit(EditorAction action) {
     case EditorAction::Recognize: RecognizeView(document_->Freeze(), RecognitionKind::Text, sessionId_); break;
     case EditorAction::RecognizeCopy: RecognizeView(document_->Freeze(), RecognitionKind::Text, sessionId_, true); break;
     case EditorAction::ScanCode: RecognizeView(document_->Freeze(), RecognitionKind::Qr, sessionId_); break;
+    case EditorAction::CopyRecognizedText:
+        CopyRecognizedText();
+        break;
+    case EditorAction::SelectRecognizedText:
+        textAnchor_ = 0;
+        textEnd_ = inlineRecognition_->locations.size() - 1;
+        Refresh();
+        break;
+    case EditorAction::ViewRecognizedText:
+        ShowRecognitionResult(*inlineRecognition_, sessionId_);
+        return;
+    case EditorAction::ExitRecognition: {
+        const bool releaseMouse = draggingText_;
+        ClearInlineRecognition();
+        if (releaseMouse && GetCapture()) ReleaseCapture();
+        RefreshToolbar();
+        Refresh();
+        break;
+    }
     case EditorAction::Scroll: StartLive(LiveMode::Scroll); return;
     case EditorAction::Record: StartLive(LiveMode::Record); return;
     case EditorAction::RecordWithAudio: StartLive(LiveMode::Record, true); return;
@@ -1293,11 +1434,21 @@ void CaptureSession::Edit(EditorAction action) {
         return;
     }
     if (overlay_ && previousTool != tool_) {
+        toolWheelDelta_ = 0;
         if (tool_) selected_.reset();
         RefreshToolbar();
         Refresh();
     }
     FocusEditor();
+}
+
+void CaptureSession::AdjustToolSize(int steps) {
+    if (!steps || !tool_ || !document_ || !toolbar_ || busy_ || drag_ != Drag::None || recognitionPending_ ||
+        inlineRecognition_ || toolbar_->TextOpen()) return;
+    if (const auto parameters = toolbar_->SizeAfterSteps(steps)) {
+        if (preferences_.showHints) editorStatus_ = toolbar_->SizeLabel(*parameters);
+        ApplyParameters(ActiveTool(tool_), *parameters, false);
+    }
 }
 
 /// Apply parameters to future strokes or to the mark selected in the editor.
@@ -1321,6 +1472,41 @@ void CaptureSession::ApplyParameters(EditorAction target, AnnotationParameters p
         else if (ParametersOf(*selected) != parameters) document_->Replace(updated.id, std::move(updated));
     }
     if (!preview) RefreshToolbar();
+    Refresh();
+    if (!preview) FocusEditor();
+}
+
+void CaptureSession::ApplyCaptureOption(CaptureOption option, unsigned choice, bool preview) {
+    if (!document_ || document_->Mask() || busy_ || inlineRecognition_ || drag_ != Drag::None) return;
+    if (!recognitionPending_) editorStatus_.clear();
+    auto updated = appearance_;
+    bool remember = preferences_.captureAppearance.has_value();
+    switch (option) {
+    case CaptureOption::Radius: updated.radius = static_cast<int>(choice); break;
+    case CaptureOption::Aspect:
+        if (choice != aspect_) {
+            aspect_ = choice;
+            document_->SetCrop(FitCropAspect(crop_, CaptureAspects[aspect_]));
+            crop_ = document_->Freeze().crop;
+        }
+        break;
+    case CaptureOption::Shadow: updated.shadow = choice; break;
+    case CaptureOption::Border: updated.border = static_cast<ImageBorder>(choice); break;
+    case CaptureOption::BorderWidth:
+        updated.borderWidth = choice;
+        if (updated.border == ImageBorder::None) updated.border = ImageBorder::Blue;
+        break;
+    case CaptureOption::Remember: remember = choice != 0; break;
+    }
+    if (FitsImageLimits(DecoratedBounds(crop_, updated))) appearance_ = updated;
+    else editorStatus_ = L"选区过大，缩小后可增加阴影或边框。";
+    if (!preview && option != CaptureOption::Aspect) {
+        const auto requested = remember ? std::optional{appearance_} : std::nullopt;
+        if (requested != preferences_.captureAppearance) {
+            if (saveCaptureAppearance_(requested)) preferences_.captureAppearance = requested;
+            else editorStatus_ = L"无法保存截图外观设置。";
+        }
+    }
     Refresh();
     if (!preview) FocusEditor();
 }
@@ -1410,6 +1596,7 @@ bool CaptureSession::InteractInlineRecognition(const OverlayEvent& event, PointP
     switch (event.kind) {
     case OverlayEventKind::Press:
     case OverlayEventKind::DoubleClick:
+        editorStatus_.clear();
         textAnchor_ = textEnd_ = FindRecognizedWord(point, false);
         draggingText_ = textAnchor_.has_value();
         hoveredWord_ = textAnchor_;
@@ -1428,44 +1615,63 @@ bool CaptureSession::InteractInlineRecognition(const OverlayEvent& event, PointP
         if (draggingText_) {
             if (const auto word = FindRecognizedWord(point, true)) textEnd_ = word;
             draggingText_ = false;
+            hoveredWord_ = FindRecognizedWord(point, false);
             Refresh();
         }
         return true;
     case OverlayEventKind::LostCapture:
+        if (!draggingText_) return true;
         draggingText_ = false;
+        hoveredWord_ = FindRecognizedWord(point, false);
+        Refresh();
         return true;
     default:
         return false;
     }
 }
 
-/// Copy selected words using the OCR reading order and line breaks.
-void CaptureSession::CopyRecognizedSelection() {
-    if (!inlineRecognition_ || !textAnchor_ || !textEnd_) {
-        editorStatus_ = L"请先在图中选择文字。";
-        Refresh();
-        return;
-    }
-    const auto [first, last] = std::minmax(*textAnchor_, *textEnd_);
+/// Copy the selected range or the full recognized text when no range is selected.
+void CaptureSession::CopyRecognizedText() {
     const auto& words = inlineRecognition_->locations;
-    std::wstring text;
-    if (first == 0 && last + 1 == words.size()) text = inlineRecognition_->text;
-    if (text.empty()) {
-        for (size_t i = first; i <= last; ++i) {
+    const bool hasRange = textAnchor_ && textEnd_;
+    const size_t first = hasRange ? std::min(*textAnchor_, *textEnd_) : 0;
+    const size_t end = hasRange ? std::max(*textAnchor_, *textEnd_) + 1 : words.size();
+    const bool all = first == 0 && end == words.size();
+    const bool useFullText = all && !inlineRecognition_->text.empty();
+    std::wstring selected;
+    if (!useFullText) {
+        for (size_t i = first; i < end; ++i) {
             if (i > first) {
-                if (words[i].line != words[i - 1].line) text += L"\r\n";
-                else text.append(static_cast<size_t>(words[i].spacesBefore), L' ');
+                if (words[i].line != words[i - 1].line) selected += L"\r\n";
+                else selected.append(static_cast<size_t>(words[i].spacesBefore), L' ');
             }
-            text += words[i].text;
+            selected += words[i].text;
         }
     }
+    const auto& text = useFullText ? inlineRecognition_->text : selected;
     ++clipboardIntent_;
-    editorStatus_ = SUCCEEDED(TryWriteClipboardText(owner_, text)) ? L"已复制选中的文字。" : L"剪贴板正在使用，请重试。";
+    editorStatus_ = SUCCEEDED(TryWriteClipboardText(owner_, text))
+        ? all ? L"已复制全部文字。" : L"已复制选中文字。"
+        : L"剪贴板正在使用，请重试。";
     Refresh();
+}
+
+void CaptureSession::ShowRecognitionResult(const RecognitionResult& result, uint64_t session) {
+    if (!recognitionWindow_) {
+        recognitionWindow_ = std::make_unique<RecognitionWindow>(instance_, owner_, setRecognitionCopy_);
+    }
+    std::function<void()> closed;
+    if (session) closed = [this, session] {
+        post_([this, session] {
+            if (AcceptsResult(session)) FocusEditor();
+        });
+    };
+    recognitionWindow_->Show(result, settings_().copyRecognizedTextDirectly, std::move(closed));
 }
 
 void CaptureSession::RecognizeView(const DocumentView& view, RecognitionKind kind, uint64_t session, bool copyText) {
     if (session && recognitionPending_) return;
+    copyText = copyText || (kind == RecognitionKind::Text && settings_().copyRecognizedTextDirectly);
     const auto copyTicket = copyText ? ++clipboardIntent_ : 0;
     const bool onImage = session && kind == RecognitionKind::Text && !copyText;
     const auto id = ++recognitionId_;
@@ -1498,14 +1704,17 @@ void CaptureSession::RecognizeView(const DocumentView& view, RecognitionKind kin
                         editorStatus_.clear();
                         if (auto* data = std::get_if<RecognitionResult>(&result)) {
                             if (onImage) {
+                                std::erase_if(data->locations, [](const RecognizedWord& word) {
+                                    return word.bounds.Empty() || word.text.empty();
+                                });
                                 if (!document_ || crop_ != crop || drag_ != Drag::None || nudgeStart_) {
                                     editorStatus_ = L"选区正在调整，可重新识别文字。";
                                 } else if (data->locations.empty()) {
-                                    editorStatus_ = L"未识别到可选中的文字。";
+                                    if (data->text.empty()) editorStatus_ = L"未识别到可复制的文字。";
+                                    else ShowRecognitionResult(*data, session);
                                 } else {
                                     for (auto& word : data->locations) word.bounds = Offset(word.bounds, crop.left, crop.top);
                                     inlineRecognition_ = std::make_shared<const RecognitionResult>(std::move(*data));
-                                    editorStatus_ = L"拖动选字 · Ctrl+C 复制 · Ctrl+A 全选 · Esc 返回编辑";
                                     RefreshToolbar();
                                 }
                                 Refresh();
@@ -1520,14 +1729,7 @@ void CaptureSession::RecognizeView(const DocumentView& view, RecognitionKind kin
                                 }
                                 notice_(L"剪贴板正在使用，可在结果窗口重试复制。");
                             }
-                            if (!recognitionWindow_) recognitionWindow_ = std::make_unique<RecognitionWindow>(instance_, owner_);
-                            std::function<void()> closed;
-                            if (session) closed = [this, session] {
-                                post_([this, session] {
-                                    if (AcceptsResult(session)) FocusEditor();
-                                });
-                            };
-                            recognitionWindow_->Show(*data, std::move(closed));
+                            ShowRecognitionResult(*data, session);
                         } else {
                             editorStatus_ = L"识别未完成，可重试。";
                             notice_(std::get<Failure>(result).message);
@@ -1579,8 +1781,14 @@ void CaptureSession::CopyColor(PointPx point) {
     });
 }
 
-void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id, int rotation) {
+void CaptureSession::Submit(Output output, DocumentView view, uint64_t id, int rotation) {
     if (busy_ || !FitsImageLimits(view.crop)) {
+        return;
+    }
+    if (id && !view.mask) view.appearance = appearance_;
+    const auto decorated = DecoratedBounds(view.crop, view.appearance);
+    if (!FitsImageLimits(decorated)) {
+        notice_(L"添加阴影后图像尺寸过大，请缩小选区。");
         return;
     }
     std::optional<SaveTarget> destination;
@@ -1615,7 +1823,7 @@ void CaptureSession::Submit(Output output, const DocumentView& view, uint64_t id
         Refresh();
     }
     const auto quickFormat = preferences_.quickSaveFormat == QuickSaveFormat::Jpeg ? ImageFormat::Jpeg : ImageFormat::Png;
-    const PointPx position{origin_.x + view.crop.left, origin_.y + view.crop.top};
+    const PointPx position{origin_.x + decorated.left, origin_.y + decorated.top};
     const auto oldPin = editingPin_;
     if (!graphics_.Post([this, id, output, view, position, oldPin, rotation, quickFormat, destination = std::move(destination),
                     directory = std::move(directory)](GraphicsDevice& graphics) mutable {
@@ -1745,7 +1953,10 @@ void CaptureSession::FinishOutput(uint64_t id, std::wstring message, bool succes
         lastMonitorLayout_.clear();
         for (const auto& monitor : topology_.monitors) lastMonitorLayout_.emplace_back(monitor.bounds, monitor.dpi);
     }
-    if (success && output != Output::Copy) savedRevision_ = document_->Revision();
+    if (success && output != Output::Copy) {
+        savedRevision_ = document_->Revision();
+        savedAppearance_ = appearance_;
+    }
     if (success && (pin || copyOnConfirm_ || !preferences_.keepEditingAfterOutput)) {
         Cancel();
         return;
@@ -1761,6 +1972,7 @@ bool CaptureSession::AddPin(PinAsset asset, PointPx anchor, std::optional<PinVie
     const auto pin = std::make_shared<PinWindow>(instance_, graphics_,
         [this](PinWindow& window, PinAction action) { InteractPin(window, action); },
         [this](std::wstring message) { post_([this, message = std::move(message)] { notice_(message); }); }, post_);
+    pin->SetBorder(settings_().pinBorder);
     if (FAILED(pin->Show(std::move(asset), anchor))) {
         return false;
     }
@@ -1772,6 +1984,10 @@ bool CaptureSession::AddPin(PinAsset asset, PointPx anchor, std::optional<PinVie
     }
     pins_.push_back(pin);
     return true;
+}
+
+void CaptureSession::SetPinBorder(ImageBorder border) {
+    for (const auto& pin : pins_) pin->SetBorder(border);
 }
 
 /// Remove the pin and keep its current appearance in the bounded history.

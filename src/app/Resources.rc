@@ -1,3 +1,4 @@
 #include <windows.h>
 
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "ScreenshotTool.manifest"
+LUCIDE_ICON_FONT RCDATA "assets/lucide/lucide.ttf"

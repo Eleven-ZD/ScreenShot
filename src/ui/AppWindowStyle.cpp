@@ -117,9 +117,10 @@ AppWindowStyle::~AppWindowStyle() {
     if (fieldBrush_) DeleteObject(fieldBrush_);
 }
 
-void AppWindowStyle::Attach(HWND window, UINT defaultButton) {
+void AppWindowStyle::Attach(HWND window, UINT defaultButton, std::optional<unsigned> captionColor) {
     window_ = window;
     defaultButton_ = defaultButton;
+    captionColor_ = captionColor;
     dpi_ = GetDpiForWindow(window_);
     if (!dpi_) dpi_ = 96;
     SetPropW(window_, StyleProperty, this);
@@ -177,7 +178,7 @@ void AppWindowStyle::RefreshColors() {
     fieldBrush_ = CreateSolidBrush(highContrast_ ? GetSysColor(COLOR_WINDOW) : Rgb(Field));
 
     const BOOL dark = !highContrast_;
-    const COLORREF caption = dark ? Rgb(Panel) : DWMWA_COLOR_DEFAULT;
+    const COLORREF caption = dark ? Rgb(captionColor_.value_or(Panel)) : DWMWA_COLOR_DEFAULT;
     const COLORREF text = dark ? Rgb(Text) : DWMWA_COLOR_DEFAULT;
     DwmSetWindowAttribute(window_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     DwmSetWindowAttribute(window_, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
@@ -207,25 +208,33 @@ void AppWindowStyle::ApplyFont(HWND control) const {
 void AppWindowStyle::DrawHotkey(HWND field, HDC dc, const wchar_t* label) const {
     RECT rect{};
     GetClientRect(field, &rect);
-    Fill(dc, rect, Rgb(Field));
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    Fill(dc, rect, Rgb(Panel));
     const bool focused = GetFocus() == field;
-    SetDCBrushColor(dc, Rgb(focused ? Accent : Border));
-    FrameRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    const auto old = SelectObject(dc, font_ ? font_ : GetStockObject(DEFAULT_GUI_FONT));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, Rgb(focused ? Active : Field));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, Px(12), Px(12));
+    SelectObject(dc, font_ ? font_ : GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, Rgb(Text));
     rect.left += Px(8);
     rect.right -= Px(6);
     DrawTextW(dc, label, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(dc, old);
+    RestoreDC(dc, saved);
 }
 
 void AppWindowStyle::DrawNavigationButton(const DRAWITEMSTRUCT& item, bool selected) const {
-    DrawButton(item, true, selected);
+    DrawButton(item, ButtonKind::Navigation, selected);
+}
+
+void AppWindowStyle::DrawChoiceButton(const DRAWITEMSTRUCT& item) const {
+    DrawButton(item, ButtonKind::Choice);
 }
 
 /// Paint primary, secondary, disabled and keyboard-focus button states.
-void AppWindowStyle::DrawButton(const DRAWITEMSTRUCT& item, bool navigation, bool selected) const {
+void AppWindowStyle::DrawButton(const DRAWITEMSTRUCT& item, ButtonKind kind, bool selected) const {
     const HDC dc = item.hDC;
     const int saved = SaveDC(dc);
     if (!saved) return;
@@ -236,41 +245,42 @@ void AppWindowStyle::DrawButton(const DRAWITEMSTRUCT& item, bool navigation, boo
     const bool enabled = !(item.itemState & ODS_DISABLED);
     const bool hover = enabled && WindowFromPoint(pointer) == item.hwndItem;
     const bool pressed = enabled && (item.itemState & ODS_SELECTED);
+    const bool navigation = kind == ButtonKind::Navigation;
+    const bool choice = kind == ButtonKind::Choice;
     const bool primary = item.CtlID == defaultButton_;
-    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const bool focused = enabled && (item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS;
     auto fill = primary && enabled ? pressed ? AccentPressed : hover ? AccentHover : Accent
         : pressed ? Pressed : hover ? Hover : Field;
     if (navigation) fill = selected ? Active : pressed ? Pressed : hover ? Hover : Shade;
-    auto ink = !enabled ? Disabled : primary ? Shade : selected ? AccentHover : Text;
-    auto line = focused ? Accent : navigation ? selected ? Accent : fill : primary && enabled ? fill : Border;
+    if (focused && !pressed) fill = primary ? AccentHover : Pressed;
+    const auto ink = !enabled ? Disabled : primary ? Shade : selected ? AccentHover : Text;
     COLORREF background = Rgb(fill);
     COLORREF foreground = Rgb(ink);
-    COLORREF border = Rgb(line);
     if (highContrast_) {
-        background = GetSysColor(pressed || (enabled && (primary || selected)) ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
-        foreground = GetSysColor(!enabled ? COLOR_GRAYTEXT : pressed || primary || selected ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
-        border = GetSysColor(COLOR_BTNTEXT);
+        const bool highlighted = enabled && (primary || selected || pressed || focused);
+        background = GetSysColor(highlighted ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
+        foreground = GetSysColor(!enabled ? COLOR_GRAYTEXT : highlighted ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
     }
     Fill(dc, rect, highContrast_ ? GetSysColor(COLOR_WINDOW) : Rgb(navigation ? Shade : Panel));
     SelectObject(dc, GetStockObject(DC_BRUSH));
-    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(NULL_PEN));
     SetDCBrushColor(dc, background);
-    SetDCPenColor(dc, border);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, Px(12), Px(12));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, Px(navigation ? 14 : 12), Px(navigation ? 14 : 12));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, foreground);
     wchar_t label[128]{};
     GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
     auto labelRect = rect;
-    if (navigation) {
+    if (navigation || choice) {
         labelRect.left += Px(12);
-        labelRect.right -= Px(6);
+        labelRect.right -= Px(choice ? 28 : 6);
     }
     DrawTextW(dc, label, -1, &labelRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
-              (navigation ? DT_LEFT : DT_CENTER));
-    if (focused) {
-        InflateRect(&rect, -Px(3), -Px(3));
-        DrawFocusRect(dc, &rect);
+              (navigation || choice ? DT_LEFT : DT_CENTER));
+    if (choice) {
+        RECT arrow{rect.right - Px(25), rect.top, rect.right - Px(5), rect.bottom};
+        if (!highContrast_) SetTextColor(dc, Rgb(enabled ? Muted : Disabled));
+        DrawTextW(dc, L"▾", 1, &arrow, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
     RestoreDC(dc, saved);
 }

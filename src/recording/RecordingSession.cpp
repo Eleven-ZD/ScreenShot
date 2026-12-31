@@ -38,10 +38,40 @@ RecordingSession::~RecordingSession() {
 }
 
 void RecordingSession::StartAudio() {
-    const auto receive = [this](AudioChunk chunk) { AddAudio(std::move(chunk)); };
+    const auto receive = [this, offset = pausedDuration_](AudioChunk chunk) {
+        if (muted_) return;
+        chunk.qpc -= offset;
+        AddAudio(std::move(chunk));
+    };
     const auto failed = [this](HRESULT) { const std::scoped_lock lock(audioLock_); audioLost_ = true; };
     if (options_.loopback) loopback_.Start(true, receive, failed);
     if (options_.microphone) microphone_.Start(false, receive, failed);
+}
+
+void RecordingSession::SetPaused(bool paused, int64_t now) {
+    if (paused == Paused()) return;
+    if (paused) {
+        pausedAt_ = now;
+        microphone_.Stop();
+        loopback_.Stop();
+        // Discard any samples that arrived between the pause command and the audio workers stopping.
+        const auto cutoff = pausedAt_ - pausedDuration_;
+        const std::scoped_lock lock(audioLock_);
+        for (auto& chunk : audio_) {
+            const auto beforePause = std::max<int64_t>(0, cutoff - chunk.qpc);
+            const auto frames = static_cast<size_t>(beforePause * chunk.rate / 10000000);
+            chunk.samples.resize(std::min(chunk.samples.size(), frames * chunk.channels));
+        }
+        std::erase_if(audio_, [](const auto& chunk) { return chunk.samples.empty(); });
+    } else {
+        pausedDuration_ += std::max<int64_t>(0, now - pausedAt_);
+        pausedAt_ = 0;
+        if (file_) StartAudio();
+    }
+}
+
+int64_t RecordingSession::ActiveTime(int64_t now) const noexcept {
+    return clock_.RelativeToStart((Paused() ? pausedAt_ : now) - pausedDuration_);
 }
 
 void RecordingSession::AddAudio(AudioChunk chunk) {
@@ -70,7 +100,7 @@ HRESULT RecordingSession::Receive(CpuImage pixels, int64_t stamp) {
 
 HRESULT RecordingSession::Pump(int64_t now) {
     if (!file_ || lastFrame_.empty() || FAILED(failure_)) return failure_;
-    const auto limit = std::max<int64_t>(0, clock_.RelativeToStart(now));
+    const auto limit = std::max<int64_t>(0, ActiveTime(now));
     for (unsigned count = 0; count < 8; ++count) {
         const auto next = clock_.VideoAt(videoFrame_);
         if (next.time > limit) break;
@@ -115,7 +145,7 @@ Result<RecordingArtifact> RecordingSession::Stop(int64_t now) {
     microphone_.Stop();
     loopback_.Stop();
     if (!file_ || lastFrame_.empty()) return Failure{FAILED(failure_) ? failure_ : E_FAIL, L"没有取得可保存的录屏画面。"};
-    const auto end = clock_.RelativeToStart(now);
+    const auto end = ActiveTime(now);
     while (SUCCEEDED(failure_) && clock_.VideoAt(videoFrame_).time <= end) {
         if (FAILED(Pump(now))) break;
     }

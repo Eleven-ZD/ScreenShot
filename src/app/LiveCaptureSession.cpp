@@ -6,6 +6,11 @@
 namespace screenshot {
 
 struct LiveCaptureSession::State {
+    struct RecordingChange {
+        LiveControl action;
+        bool enabled;
+        int64_t timestamp;
+    };
     uint64_t id{};
     LiveMode mode{};
     ScrollDirection direction{};
@@ -16,6 +21,9 @@ struct LiveCaptureSession::State {
     std::condition_variable ready;
     LiveFrameSlot latest;
     std::optional<HRESULT> end;
+    std::deque<RecordingChange> recordingChanges;
+    std::atomic_bool paused{};
+    bool muted{};
     std::atomic<int> leading{};
     std::atomic<int> trailing{};
     int64_t lastQpc{};
@@ -26,7 +34,7 @@ struct LiveCaptureSession::State {
     }
 
     void Accept(GraphicsDevice& graphics, LiveFrame frame) {
-        if (discard || released || frame.session != id) return;
+        if (discard || released || paused || frame.session != id) return;
         const auto stamp = frame.pixels.timestamp100ns;
         const auto interval = mode == LiveMode::Scroll ? 900000 : 290000;
         if (lastQpc && stamp >= lastQpc && stamp - lastQpc < interval) return;
@@ -37,7 +45,7 @@ struct LiveCaptureSession::State {
         auto read = ImageRenderer(graphics).DetachBase(source, bounds);
         if (auto* image = std::get_if<CpuImage>(&read)) {
             const std::scoped_lock lock(mutex);
-            if (end) return;
+            if (end || paused) return;
             latest.Publish(stamp, std::move(*image));
             ready.notify_one();
         } else Terminal(std::get<Failure>(read).code);
@@ -61,13 +69,30 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
     state->mode = mode;
     state->direction = direction;
     state->options = options;
-    const auto control = controls_.Show(mode, request, direction == ScrollDirection::Vertical,
+    const auto control = controls_.Show(mode, request, direction == ScrollDirection::Vertical, options,
         [this, weak = std::weak_ptr<State>(state)](LiveControl action, int first, int last) {
             post_([this, weak, action, first, last] {
                 const auto active = weak.lock();
                 if (!active || active != current_ || !CanControl()) return;
                 if (action == LiveControl::Cancel) RequestCancel();
                 if (action == LiveControl::ToggleAuto) AutoToggle();
+                if (action == LiveControl::TogglePause || action == LiveControl::ToggleMute) {
+                    if (active->mode != LiveMode::Record) return;
+                    const bool pause = action == LiveControl::TogglePause;
+                    const auto timestamp = MediaClockNow();
+                    const bool enabled = pause ? !active->paused.load() : !active->muted;
+                    {
+                        const std::scoped_lock lock(active->mutex);
+                        if (pause) {
+                            active->paused = enabled;
+                            active->latest.pending.reset();
+                        } else active->muted = enabled;
+                        active->recordingChanges.push_back({action, enabled, timestamp});
+                        active->ready.notify_one();
+                    }
+                    if (pause) controls_.SetPaused(enabled);
+                    else controls_.SetMuted(enabled);
+                }
                 if (action == LiveControl::Complete) {
                     active->leading = first;
                     active->trailing = last;
@@ -92,13 +117,15 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
             for (;;) {
                 std::optional<std::pair<int64_t, CpuImage>> frame;
                 std::optional<HRESULT> end;
+                std::deque<State::RecordingChange> changes;
                 {
                     std::unique_lock lock(state->mutex);
                     if (recorder) state->ready.wait_for(lock, std::chrono::milliseconds(16),
-                        [&] { return state->latest.pending || state->end; });
+                        [&] { return state->latest.pending || state->end || !state->recordingChanges.empty(); });
                     else state->ready.wait(lock, [&] { return state->latest.pending || state->end; });
                     frame.swap(state->latest.pending);
                     end = state->end;
+                    changes.swap(state->recordingChanges);
                 }
                 if (state->discard) break;
                 if (scroll && frame) {
@@ -115,7 +142,11 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
                     });
                 }
                 if (recorder) {
-                    if (frame) {
+                    for (const auto change : changes) {
+                        if (change.action == LiveControl::TogglePause) recorder->SetPaused(change.enabled, change.timestamp);
+                        else recorder->SetMuted(change.enabled);
+                    }
+                    if (frame && !recorder->Paused()) {
                         const auto arrived = GetTickCount64();
                         status = recorder->Receive(std::move(frame->second), frame->first);
                         if (!clockStarted && SUCCEEDED(status)) {
@@ -127,7 +158,7 @@ HRESULT LiveCaptureSession::Start(uint64_t id, LiveMode mode, LiveCaptureRequest
                             });
                         }
                     }
-                    if (SUCCEEDED(status)) status = recorder->Pump(MediaClockNow());
+                    if (SUCCEEDED(status) && !recorder->Paused()) status = recorder->Pump(MediaClockNow());
                     if (FAILED(status)) break;
                 }
                 if (end) { status = *end; break; }

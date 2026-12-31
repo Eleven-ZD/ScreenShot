@@ -16,19 +16,19 @@ namespace {
 constexpr wchar_t WindowClass[] = L"ScreenshotTool.Settings";
 enum : UINT {
     GeneralPage = 100, CapturePage, SavePage, RecordingPage, HintsPage, SaveCommand, ResetCommand, Status,
-    HotkeyLabel, HotkeyField, HotkeyHint, FolderLabel, FolderField, BrowseCommand, OpenFolderCommand,
+    HotkeyLabel, HotkeyField, HotkeyHint, PinBorderLabel, PinBorderValue, FolderLabel, FolderField, BrowseCommand, OpenFolderCommand,
     ModeLabel, ModeValue, SnapLabel, SnapValue, ZoomLabel, ZoomValue, BorderLabel, BorderValue, FormatLabel, FormatValue,
-    KeepLabel, KeepValue, AfterLabel, AfterValue, DelayLabel, DelayValue, AudioLabel, AudioValue, AudioHint, HintsLabel, HintsValue,
+    KeepLabel, KeepValue, OcrCopyLabel, OcrCopyValue, AfterLabel, AfterValue, AfterHint, DelayLabel, DelayValue,
+    AudioLabel, AudioValue, AudioHint, HintsLabel, HintsValue,
     SectionHeading
 };
 
 constexpr std::array<const wchar_t*, 5> PageNames{L"常规", L"截图", L"保存", L"录屏", L"提示"};
-constexpr COLORREF CardColor = RGB(29, 42, 54);
 
 /// Map fields to their settings pages independently of the control creation order.
 UINT FieldPage(UINT id) noexcept {
-    if (id <= HotkeyHint) return GeneralPage;
-    if (id <= OpenFolderCommand || (id >= FormatLabel && id <= KeepValue)) return SavePage;
+    if (id <= PinBorderValue) return GeneralPage;
+    if (id <= OpenFolderCommand || (id >= FormatLabel && id <= OcrCopyValue)) return SavePage;
     if (id <= DelayValue) return CapturePage;
     return id <= AudioHint ? RecordingPage : HintsPage;
 }
@@ -41,9 +41,17 @@ constexpr std::array<const wchar_t*, 3> Modes{L"矩形选区", L"自由选区", 
 constexpr std::array<const wchar_t*, 3> Borders{L"细 · 2 px", L"标准 · 3 px", L"粗 · 4 px"};
 constexpr std::array<const wchar_t*, 2> Formats{L"PNG", L"JPEG"};
 constexpr std::array<const wchar_t*, 4> Audio{L"静音", L"系统声音", L"麦克风", L"系统声音和麦克风"};
-constexpr std::array<const wchar_t*, 2> After{L"进入标注", L"弹出操作菜单"};
+constexpr std::array AfterNames{L"进入标注", L"显示操作菜单", L"复制到剪贴板", L"快速保存到目录", L"贴图到屏幕"};
+constexpr std::array AfterHints{
+    L"确认选区后打开标注工具。", L"每次截图后选择复制、保存、贴图或识别文字。",
+    L"复制后是否继续编辑，由「保存」页的选项决定。", L"使用「保存」页的目录、格式和继续编辑选项。",
+    L"确认截图后立即打开置顶贴图。"
+};
+static_assert(AfterNames.size() == AfterHints.size() && AfterNames.size() == static_cast<size_t>(AfterCaptureMode::Pin) + 1);
 constexpr std::array<const wchar_t*, 4> Delays{L"立即", L"3 秒", L"5 秒", L"10 秒"};
 constexpr std::array<const wchar_t*, 2> Flags{L"关闭", L"开启"};
+constexpr std::array ChoiceButtons{ModeValue, SnapValue, ZoomValue, BorderValue, FormatValue,
+                                   KeepValue, OcrCopyValue, AfterValue, DelayValue, AudioValue, HintsValue, PinBorderValue};
 
 std::wstring ControlText(HWND control) {
     const int length = GetWindowTextLengthW(control);
@@ -94,6 +102,20 @@ bool SettingsWindow::CapturingHotkey() const noexcept {
     return window_ && GetFocus() == GetDlgItem(window_, HotkeyField);
 }
 
+void SettingsWindow::SyncRecognitionCopy(bool enabled) {
+    if (!window_) return;
+    original_.copyRecognizedTextDirectly = enabled;
+    draft_.copyRecognizedTextDirectly = enabled;
+    Refresh();
+}
+
+void SettingsWindow::SyncCaptureAppearance(std::optional<CaptureAppearance> appearance) {
+    if (!window_) return;
+    original_.captureAppearance = appearance;
+    draft_.captureAppearance = appearance;
+    Refresh();
+}
+
 void SettingsWindow::Show(const Settings& settings, bool hotkeyRegistered) {
     if (window_) {
         ShowWindow(window_, SW_RESTORE);
@@ -132,6 +154,8 @@ void SettingsWindow::CreateControls() {
     const auto hotkey = style_.Control(HOTKEY_CLASSW, L"", WS_TABSTOP, HotkeyField);
     SetWindowSubclass(hotkey, HotkeyProc, 1, reinterpret_cast<DWORD_PTR>(this));
     label(HotkeyHint, L"聚焦输入框后按下组合键。");
+    label(PinBorderLabel, L"贴图边框样式");
+    style_.Button(L"", PinBorderValue);
     label(FolderLabel, L"快速保存目录");
     const auto edit = style_.Control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, FolderField);
     InstallEditContextMenu(edit);
@@ -149,8 +173,11 @@ void SettingsWindow::CreateControls() {
     style_.Button(L"", FormatValue);
     label(KeepLabel, L"复制或保存后继续编辑");
     style_.Button(L"", KeepValue);
-    label(AfterLabel, L"框选后的动作");
+    label(OcrCopyLabel, L"识别文字后直接复制");
+    style_.Button(L"", OcrCopyValue);
+    label(AfterLabel, L"截图后动作");
     style_.Button(L"", AfterValue);
+    label(AfterHint, L"");
     label(DelayLabel, L"截图延时");
     style_.Button(L"", DelayValue);
     label(AudioLabel, L"录屏首选音源");
@@ -167,7 +194,7 @@ void SettingsWindow::CreateControls() {
     ShowPage(page_);
 }
 
-/// Lay out the settings navigation, current card and persistent footer.
+/// Lay out the settings navigation, content and persistent footer.
 void SettingsWindow::Layout() {
     RECT rect{};
     GetClientRect(window_, &rect);
@@ -178,9 +205,9 @@ void SettingsWindow::Layout() {
     const int footer = height - px(46);
     const int right = width - margin;
     const bool compact = width < px(510);
-    navigation_ = compact ? RectPx{0, 0, width, px(52)} : RectPx{0, 0, px(154), footer - px(8)};
-    card_ = {compact ? margin : navigation_.right + margin,
-             compact ? navigation_.bottom + margin : margin, right, footer - px(28)};
+    navigation_ = compact ? RectPx{0, 0, width, px(52)} : RectPx{0, 0, px(154), footer - px(26)};
+    content_ = {compact ? margin : navigation_.right + margin,
+                compact ? navigation_.bottom + margin : margin, right, footer - px(28)};
     const auto move = [&](UINT id, int x, int y, int w, int h) {
         if (const auto control = GetDlgItem(window_, id)) {
             MoveWindow(control, x, y, std::max(1, w), std::max(1, h), TRUE);
@@ -195,27 +222,33 @@ void SettingsWindow::Layout() {
         const int y = px(10) + (compact ? 0 : i * (px(32) + gap));
         move(GeneralPage + i, x, y, navWidth, px(32));
     }
-    const int left = card_.left + px(16);
-    const int insideRight = card_.right - px(16);
+    const int left = content_.left + px(16);
+    const int insideRight = content_.right - px(16);
     const int insideWidth = std::max(1, insideRight - left);
-    const int top = card_.top + px(50);
-    const int row = std::clamp((card_.bottom - top - px(10)) / (page_ == CapturePage ? 6 : 5), px(18), px(38));
+    const int top = content_.top + px(50);
+    const int rowSpace = content_.bottom - top - px(10);
+    const int afterHintHeight = page_ == CapturePage && rowSpace >= px(180) ? px(24) : 0;
+    const int rowCount = page_ == CapturePage || page_ == SavePage ? 6 : 5;
+    const int row = std::clamp((rowSpace - afterHintHeight) / rowCount, px(18), px(38));
     const int valueWidth = std::min(px(198), insideWidth * 46 / 100);
     const auto option = [&](UINT label, UINT button, int y) {
         move(label, left, y + px(4), insideWidth - valueWidth - px(8), row - px(4));
         move(button, insideRight - valueWidth, y, valueWidth, row - px(4));
     };
 
-    move(SectionHeading, left, card_.top + px(15), insideWidth, px(24));
+    move(SectionHeading, left, content_.top + px(10), insideWidth, px(24));
     move(HotkeyLabel, left, top, insideWidth, px(21));
     move(HotkeyField, left, top + px(25), std::min(insideWidth, px(260)), px(32));
     move(HotkeyHint, left, top + px(65), insideWidth, px(24));
+    option(PinBorderLabel, PinBorderValue, top + px(104));
     option(ModeLabel, ModeValue, top);
     option(SnapLabel, SnapValue, top + row);
     option(ZoomLabel, ZoomValue, top + 2 * row);
     option(BorderLabel, BorderValue, top + 3 * row);
     option(AfterLabel, AfterValue, top + 4 * row);
-    option(DelayLabel, DelayValue, top + 5 * row);
+    move(AfterHint, left, top + 5 * row, insideWidth, afterHintHeight);
+    ShowWindow(GetDlgItem(window_, AfterHint), afterHintHeight ? SW_SHOWNA : SW_HIDE);
+    option(DelayLabel, DelayValue, top + 5 * row + afterHintHeight);
 
     move(FolderLabel, left, top, insideWidth, std::min(px(20), row));
     move(FolderField, left, top + row + px(2), insideWidth - px(85), std::min(px(26), row - px(2)));
@@ -223,6 +256,7 @@ void SettingsWindow::Layout() {
     move(OpenFolderCommand, left, top + 2 * row, px(106), std::min(px(29), row));
     option(FormatLabel, FormatValue, top + 3 * row);
     option(KeepLabel, KeepValue, top + 4 * row);
+    option(OcrCopyLabel, OcrCopyValue, top + 5 * row);
 
     option(AudioLabel, AudioValue, top);
     move(AudioHint, left, top + row + px(7), insideWidth, px(24));
@@ -235,7 +269,7 @@ void SettingsWindow::Layout() {
     InvalidateRect(window_, nullptr, TRUE);
 }
 
-/// Paint the navigation rail and content surface below the settings controls.
+/// Separate the navigation, content and footer on the window surface.
 void SettingsWindow::PaintSurface() {
     PAINTSTRUCT paint{};
     const auto dc = BeginPaint(window_, &paint);
@@ -245,12 +279,15 @@ void SettingsWindow::PaintSurface() {
         SetDCBrushColor(dc, SettingsColor(capture_ui::Shade));
         const RECT rail{navigation_.left, navigation_.top, navigation_.right, navigation_.bottom};
         FillRect(dc, &rail, brush);
-        SelectObject(dc, brush);
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, CardColor);
-        SetDCPenColor(dc, SettingsColor(capture_ui::Border));
-        if (!card_.Empty()) {
-            RoundRect(dc, card_.left, card_.top, card_.right, card_.bottom, style_.Px(16), style_.Px(16));
+        SetDCBrushColor(dc, SettingsColor(capture_ui::Border));
+        if (!content_.Empty()) {
+            const int inset = style_.Px(16);
+            const int headerRule = content_.top + style_.Px(39);
+            const int footerRule = content_.bottom + style_.Px(2);
+            const RECT header{content_.left + inset, headerRule, content_.right - inset, headerRule + 1};
+            const RECT footer{style_.Px(14), footerRule, content_.right, footerRule + 1};
+            FillRect(dc, &header, brush);
+            FillRect(dc, &footer, brush);
         }
         if (saved) RestoreDC(dc, saved);
     }
@@ -261,6 +298,7 @@ void SettingsWindow::ShowPage(UINT page) {
     const auto previous = page_;
     page_ = page;
     for (UINT id = HotkeyLabel; id <= HintsValue; ++id) {
+        if (id == AfterHint) continue;
         ShowWindow(GetDlgItem(window_, id), page_ == FieldPage(id) ? SW_SHOWNA : SW_HIDE);
     }
     SetDlgItemTextW(window_, SectionHeading, PageNames[page_ - GeneralPage]);
@@ -294,9 +332,12 @@ void SettingsWindow::Refresh() {
     SetDlgItemTextW(window_, SnapValue, Flags[draft_.snapToWindows]);
     SetDlgItemTextW(window_, ZoomValue, Flags[draft_.showMagnifier]);
     SetDlgItemTextW(window_, BorderValue, Borders[static_cast<size_t>(draft_.selectionBorder)]);
+    SetDlgItemTextW(window_, PinBorderValue, ImageBorderNames[static_cast<size_t>(draft_.pinBorder)]);
     SetDlgItemTextW(window_, FormatValue, Formats[static_cast<size_t>(draft_.quickSaveFormat)]);
     SetDlgItemTextW(window_, KeepValue, Flags[draft_.keepEditingAfterOutput]);
-    SetDlgItemTextW(window_, AfterValue, After[static_cast<size_t>(draft_.afterCapture)]);
+    SetDlgItemTextW(window_, OcrCopyValue, Flags[draft_.copyRecognizedTextDirectly]);
+    SetDlgItemTextW(window_, AfterValue, AfterNames[static_cast<size_t>(draft_.afterCapture)]);
+    SetDlgItemTextW(window_, AfterHint, AfterHints[static_cast<size_t>(draft_.afterCapture)]);
     SetDlgItemTextW(window_, DelayValue, Delays[static_cast<size_t>(draft_.captureDelay)]);
     SetDlgItemTextW(window_, AudioValue, Audio[static_cast<size_t>(draft_.recordingAudio)]);
     SetDlgItemTextW(window_, HintsValue, Flags[draft_.showHints]);
@@ -317,13 +358,15 @@ void SettingsWindow::Choose(UINT command) {
     switch (command) {
     case ModeValue: choices = Modes; current = static_cast<size_t>(draft_.selectionMode); break;
     case FormatValue: choices = Formats; current = static_cast<size_t>(draft_.quickSaveFormat); break;
-    case AfterValue: choices = After; current = static_cast<size_t>(draft_.afterCapture); break;
+    case AfterValue: choices = AfterNames; current = static_cast<size_t>(draft_.afterCapture); break;
     case DelayValue: choices = Delays; current = static_cast<size_t>(draft_.captureDelay); break;
     case AudioValue: choices = Audio; current = static_cast<size_t>(draft_.recordingAudio); break;
     case SnapValue: choices = Flags; current = draft_.snapToWindows; break;
     case ZoomValue: choices = Flags; current = draft_.showMagnifier; break;
     case BorderValue: choices = Borders; current = static_cast<size_t>(draft_.selectionBorder); break;
+    case PinBorderValue: choices = ImageBorderNames; current = static_cast<size_t>(draft_.pinBorder); break;
     case KeepValue: choices = Flags; current = draft_.keepEditingAfterOutput; break;
+    case OcrCopyValue: choices = Flags; current = draft_.copyRecognizedTextDirectly; break;
     case HintsValue: choices = Flags; current = draft_.showHints; break;
     default: return;
     }
@@ -347,7 +390,9 @@ void SettingsWindow::Choose(UINT command) {
     case SnapValue: draft_.snapToWindows = value != 0; break;
     case ZoomValue: draft_.showMagnifier = value != 0; break;
     case BorderValue: draft_.selectionBorder = static_cast<SelectionBorder>(value); break;
+    case PinBorderValue: draft_.pinBorder = static_cast<ImageBorder>(value); break;
     case KeepValue: draft_.keepEditingAfterOutput = value != 0; break;
+    case OcrCopyValue: draft_.copyRecognizedTextDirectly = value != 0; break;
     case HintsValue: draft_.showHints = value != 0; break;
     }
     Refresh();
@@ -442,15 +487,17 @@ LRESULT CALLBACK SettingsWindow::Proc(HWND window, UINT message, WPARAM wParam, 
         self->style_.DrawNavigationButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam), wParam == self->page_);
         return TRUE;
     }
-    if (message == WM_CTLCOLORSTATIC && !self->style_.HighContrast()) {
-        const auto id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
-        if (id == SectionHeading || (id >= HotkeyLabel && id <= HintsValue)) {
-            const auto dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, SettingsColor(id == SectionHeading ? capture_ui::Text : capture_ui::Muted));
-            SetBkColor(dc, CardColor);
-            SetDCBrushColor(dc, CardColor);
-            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
-        }
+    if (message == WM_DRAWITEM && lParam && std::ranges::find(ChoiceButtons, wParam) != ChoiceButtons.end()) {
+        self->style_.DrawChoiceButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
+    if (message == WM_CTLCOLORSTATIC && !self->style_.HighContrast() &&
+        GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) == SectionHeading) {
+        const auto dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, SettingsColor(capture_ui::Text));
+        SetBkColor(dc, SettingsColor(capture_ui::Panel));
+        SetDCBrushColor(dc, SettingsColor(capture_ui::Panel));
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     if (const auto styled = self->style_.Handle(message, wParam, lParam)) return *styled;
     switch (message) {
@@ -479,7 +526,7 @@ LRESULT CALLBACK SettingsWindow::Proc(HWND window, UINT message, WPARAM wParam, 
             self->WriteFields();
         } else if (command == SaveCommand || command == IDOK) self->SaveDraft();
         else if (command == IDCANCEL) self->CloseDraft();
-        else if (command >= ModeValue && command <= HintsValue) self->Choose(command);
+        else if (std::ranges::find(ChoiceButtons, command) != ChoiceButtons.end()) self->Choose(command);
         return 0;
     }
     case WM_CLOSE: self->CloseDraft(); return 0;

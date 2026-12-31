@@ -5,11 +5,9 @@
 #include "recognition/RecognitionService.h"
 #include "ui/CaptureUiStyle.h"
 
-#include <array>
-
 namespace screenshot {
 
-enum class OverlayEventKind { Move, Press, DoubleClick, Release, Key, KeyUp, ContextMenu, LostCapture, LostFocus, Activated };
+enum class OverlayEventKind { Move, Press, DoubleClick, Release, Wheel, Key, KeyUp, ContextMenu, LostCapture, LostFocus, Activated };
 
 struct OverlayEvent {
     OverlayEventKind kind;
@@ -21,6 +19,7 @@ struct OverlayEvent {
     bool shift{};
     bool alt{};
     bool space{};
+    int wheelDelta{};
 };
 
 enum class ColorValueFormat { Hex, Rgb };
@@ -48,10 +47,13 @@ struct OverlayViewState {
     PointPx cursorScreen;
     HMONITOR infoMonitor{};
     std::optional<RectPx> toolbarScreen;
-    std::array<RectPx, 2> auxiliaryToolbarScreens;
+    std::optional<RectPx> captureOptionsScreen;
+    std::optional<RectPx> adjustmentScreen;
     bool showHandles{};
+    bool dimOutsideSelection{};
     unsigned hotEdges{};
     bool showHints{};
+    bool statusHighlighted{};
     std::wstring status;
 };
 

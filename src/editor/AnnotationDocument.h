@@ -1,6 +1,7 @@
 #pragma once
 
 #include "graphics/ImageTypes.h"
+#include "editor/CaptureAppearance.h"
 #include "editor/SelectionMask.h"
 
 #include <optional>
@@ -48,6 +49,7 @@ struct DocumentView {
     RectPx crop;
     std::vector<std::shared_ptr<const Annotation>> annotations;
     std::shared_ptr<const SelectionMask> mask;
+    CaptureAppearance appearance{};
 };
 
 /// Edit annotations and crop history while sharing the original pixels.

@@ -47,9 +47,6 @@ RectPx PlaceToolbar(RectPx workArea, RectPx selectionScreen, PointPx size, unsig
 /// Position the toolbar in screen pixels and its buttons in client pixels.
 ToolbarLayout ArrangeToolbar(RectPx workArea, RectPx selectionScreen, unsigned dpi,
                             std::span<const ToolbarItemSpec> actions, int parameterWidthDip = 0, int gripWidthDip = 0);
-/// Place quick actions above the crop and tool settings alongside the main toolbar.
-RectPx PlaceQuickActions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, unsigned dpi) noexcept;
-RectPx PlaceToolOptions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, RectPx quick, unsigned dpi) noexcept;
 /// Find screen rectangles for the metadata and cursor preview without covering the toolbar.
 OverlayPanelLayout ArrangeOverlayPanels(RectPx workArea, RectPx selectionScreen, PointPx cursorScreen,
                                         PointPx infoSize, PointPx magnifierSize,

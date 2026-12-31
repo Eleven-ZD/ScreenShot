@@ -14,6 +14,8 @@ public:
     SettingsWindow(HINSTANCE instance, HWND owner, Save save);
     ~SettingsWindow();
     void Show(const Settings& settings, bool hotkeyRegistered);
+    void SyncRecognitionCopy(bool enabled);
+    void SyncCaptureAppearance(std::optional<CaptureAppearance> appearance);
     bool CapturingHotkey() const noexcept;
 
 private:
@@ -41,7 +43,7 @@ private:
     Settings draft_;
     UINT page_{};
     RectPx navigation_;
-    RectPx card_;
+    RectPx content_;
     bool hotkeyRegistered_{};
 };
 

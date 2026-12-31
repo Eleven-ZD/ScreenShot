@@ -126,36 +126,6 @@ RectPx PlaceToolbar(RectPx work, RectPx selection, PointPx size, unsigned dpi) n
     return Fit(work, {x, y}, size);
 }
 
-RectPx PlaceQuickActions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, unsigned dpi) noexcept {
-    if (work.Empty() || crop.Empty() || size.x <= 0 || size.y <= 0 ||
-        size.x > work.Width() || size.y > work.Height()) return {};
-    const int gap = capture_ui::ToPixels(capture_ui::PanelGap, dpi);
-    for (int y : {crop.top - size.y - gap, std::max(crop.top, work.top) + gap, crop.bottom + gap}) {
-        if (y < work.top || y + size.y > work.bottom) continue;
-        const auto position = Fit(work, {crop.right - size.x, y}, size);
-        if (Intersect(position, toolbar).Empty()) return position;
-    }
-    return {};
-}
-
-RectPx PlaceToolOptions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, RectPx quick, unsigned dpi) noexcept {
-    if (work.Empty() || toolbar.Empty() || size.x <= 0 || size.y <= 0 ||
-        size.x > work.Width() || size.y > work.Height()) return {};
-    const int gap = capture_ui::ToPixels(4, dpi);
-    const int below = toolbar.bottom + gap;
-    const int above = toolbar.top - size.y - gap;
-    const bool toolbarAbove = toolbar.bottom <= crop.top;
-    RectPx fallback;
-    for (int y : {toolbarAbove ? above : below, toolbarAbove ? below : above}) {
-        if (y < work.top || y + size.y > work.bottom) continue;
-        const auto position = Fit(work, {toolbar.left, y}, size);
-        if (!Intersect(position, quick).Empty()) continue;
-        if (Intersect(position, crop).Empty()) return position;
-        if (fallback.Empty()) fallback = position;
-    }
-    return fallback;
-}
-
 OverlayPanelLayout ArrangeOverlayPanels(RectPx work, RectPx selection, PointPx cursor,
                                         PointPx infoSize, PointPx magnifierSize,
                                         std::optional<RectPx> toolbar, unsigned dpi, std::span<const RectPx> auxiliary) {

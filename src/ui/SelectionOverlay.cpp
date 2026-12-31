@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cwchar>
+#include <string_view>
 
 namespace screenshot {
 
@@ -33,14 +34,20 @@ using namespace capture_ui;
 struct OverlayPaint {
     uint64_t generation{};
     UINT fontDpi{};
+    float hdrWhiteNits{};
     winrt::com_ptr<ID2D1SolidColorBrush> brush;
     winrt::com_ptr<IDWriteTextFormat> font;
+    winrt::com_ptr<IDWriteTextLayout> hintLayout;
+    std::wstring hintText;
+    int hintMaxWidth{};
+    PointPx hintSize;
 
     /// Cache graphics-thread resources until the shared device is recreated.
     void Prepare(GraphicsDevice& graphics, UINT dpi) {
         if (generation == graphics.generation && fontDpi == dpi && brush && font) return;
         brush = nullptr;
         font = nullptr;
+        hintLayout = nullptr;
         winrt::check_hresult(graphics.d2d->CreateSolidColorBrush(D2D1::ColorF(Text), brush.put()));
         winrt::check_hresult(graphics.text->CreateTextFormat(CaptureFont, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(ToPixels(13, dpi)),
@@ -52,15 +59,45 @@ struct OverlayPaint {
     }
 
     ID2D1SolidColorBrush* Ink(unsigned color, float alpha = 1) {
-        brush->SetColor(D2D1::ColorF(color, alpha));
+        brush->SetColor(PreviewColor(D2D1::ColorF(color, alpha), hdrWhiteNits));
         return brush.get();
     }
+
+    PointPx MeasureHint(IDWriteFactory& factory, std::wstring_view label, int maxWidth) {
+        if (maxWidth <= 0) return {};
+        if (hintLayout && hintText == label && hintMaxWidth == maxWidth) return hintSize;
+        winrt::com_ptr<IDWriteTextLayout> layout;
+        if (FAILED(factory.CreateTextLayout(label.data(), static_cast<UINT32>(label.size()), font.get(),
+                static_cast<float>(maxWidth), static_cast<float>(ToPixels(512, fontDpi)), layout.put()))) return {};
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics))) return {};
+        hintSize = {std::min(maxWidth, static_cast<int>(std::ceil(metrics.width))),
+                    static_cast<int>(std::ceil(metrics.height))};
+        hintText = label;
+        hintMaxWidth = maxWidth;
+        hintLayout = std::move(layout);
+        return hintSize;
+    }
 };
+
+constexpr float SelectionShadeOpacity = 0.46f;
+
+float PreviewWhite(const ImageSource& source, HMONITOR monitor) {
+    const auto* snapshot = std::get_if<std::shared_ptr<const CaptureSnapshot>>(&source);
+    if (!snapshot || !*snapshot) return 0.0f;
+    const auto& tiles = (*snapshot)->tiles;
+    const auto tile = std::ranges::find_if(tiles, [monitor](const CapturedTile& entry) {
+        return entry.monitor == monitor && entry.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    });
+    return tile != tiles.end() ? tile->sdrWhiteNits : 0.0f;
+}
 
 /// Paint the shade outside the bounding rectangle in monitor-local coordinates.
 void ShadeOutside(ID2D1DeviceContext& drawing, OverlayPaint& paint, RectPx screen, RectPx selected) {
     const auto visible = Intersect(screen, selected);
-    auto brush = paint.Ink(Shade, 0.47f);
+    auto brush = paint.Ink(0, SelectionShadeOpacity);
     if (visible.Empty()) {
         drawing.FillRectangle(ToFloat({0, 0, screen.Width(), screen.Height()}), brush);
         return;
@@ -75,11 +112,11 @@ void ShadeOutside(ID2D1DeviceContext& drawing, OverlayPaint& paint, RectPx scree
 }
 
 /// Draw a panel with the same rounded border used by the toolbar.
-void DrawPanel(ID2D1DeviceContext& drawing, OverlayPaint& paint, RectPx bounds, UINT dpi) {
+void DrawPanel(ID2D1DeviceContext& drawing, OverlayPaint& paint, RectPx bounds, UINT dpi, unsigned border = Border) {
     const float radius = static_cast<float>(ToPixels(PanelRadius, dpi));
     const auto box = D2D1::RoundedRect(ToFloat(bounds), radius, radius);
     drawing.FillRoundedRectangle(box, paint.Ink(Panel, 0.98f));
-    drawing.DrawRoundedRectangle(box, paint.Ink(Border), 1.f);
+    drawing.DrawRoundedRectangle(box, paint.Ink(border), 1.f);
 }
 
 /// Draw one vertically centered line of overlay text.
@@ -318,7 +355,6 @@ void SelectionOverlay::Present(OverlayViewState view) {
 
         try {
             graphics.Ensure();
-            ImageRenderer renderer(graphics);
             // Use the same handle centers on both sides of a mixed-DPI monitor seam.
             const auto anchor = std::ranges::find_if(state->screens, [&](const GraphState::Screen& screen) {
                 return screen.monitor.handle == view->infoMonitor;
@@ -330,11 +366,15 @@ void SelectionOverlay::Present(OverlayViewState view) {
                 }
                 const auto bounds = screen.monitor.bounds;
                 const auto dpi = screen.monitor.dpi;
+                const float hdrWhiteNits = PreviewWhite(view->source, screen.monitor.handle);
+                const auto format = hdrWhiteNits > 0.0f ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+                ImageRenderer renderer(graphics, hdrWhiteNits);
                 const RectPx local = Offset(bounds, -view->screenOrigin.x, -view->screenOrigin.y);
                 const auto selection = ScaleBounds(view->selection, view->viewScale);
                 const auto world = Offset(selection, view->screenOrigin.x, view->screenOrigin.y);
                 const bool cursorHere = bounds.Contains(view->cursorScreen);
-                const bool showInfo = !world.Empty() && screen.monitor.handle == view->infoMonitor;
+                const bool showInfo = !world.Empty() && screen.monitor.handle == view->infoMonitor &&
+                    !view->captureOptionsScreen;
                 const bool colorHint = !view->document && view->showHints;
                 const int zoom = MagnifierZoom(screen.work, dpi, colorHint);
                 const bool magnify = view->magnifier && cursorHere && zoom >= 2 &&
@@ -347,23 +387,26 @@ void SelectionOverlay::Present(OverlayViewState view) {
                 }
                 const int positionWidth = ToPixels(16 + 7 * static_cast<int>(wcslen(coordinates)), dpi);
                 const int sizeWidth = ToPixels(20 + 7 * static_cast<int>(wcslen(dimensions)), dpi);
+                const auto auxiliary = std::array{view->captureOptionsScreen.value_or(RectPx{}),
+                    view->adjustmentScreen.value_or(RectPx{})};
                 const auto panels = ArrangeOverlayPanels(screen.work, showInfo ? world : RectPx{}, view->cursorScreen,
                     {positionWidth + sizeWidth, ToPixels(26, dpi)},
                     magnify ? PointPx{std::min(screen.work.Width(), std::max(ToPixels(146, dpi),
                                       zoom * SampleSide + 2 * ToPixels(MagnifierPadding, dpi))),
                                       MagnifierHeight(zoom, dpi, colorHint)} : PointPx{},
-                    view->toolbarScreen, dpi, view->auxiliaryToolbarScreens);
+                    view->toolbarScreen, dpi, auxiliary);
                 std::optional<Bgra8> color;
                 if (!panels.magnifier.Empty()) {
                     if (const auto* image = std::get_if<std::shared_ptr<const CpuImage>>(&view->source)) {
                         color = (*image)->Pixel(view->cursor);
                     } else {
-                        auto sample = renderer.ReadPixel(view->source, view->cursor);
+                        auto sample = ImageRenderer(graphics).ReadPixel(view->source, view->cursor);
                         if (const auto* pixel = std::get_if<Bgra8>(&sample)) color = *pixel;
                     }
                 }
+                screen.paint.hdrWhiteNits = hdrWhiteNits;
                 screen.paint.Prepare(graphics, dpi);
-                screen.surface.Resize(graphics, screen.window, local.Width(), local.Height());
+                screen.surface.Resize(graphics, screen.window, local.Width(), local.Height(), format);
                 screen.surface.Begin(graphics);
                 auto drawing = graphics.d2d.get();
                 try {
@@ -378,28 +421,54 @@ void SelectionOverlay::Present(OverlayViewState view) {
                         renderer.DrawBase(view->source, local);
                     }
                     auto& paint = screen.paint;
-                    ShadeOutside(*drawing, paint, local, selection);
+                    if (view->dimOutsideSelection) ShadeOutside(*drawing, paint, local, selection);
                     const auto mask = view->document ? view->document->mask : view->mask;
                     const auto box = ToFloat(Offset(selection, -local.left, -local.top));
+                    const auto appearance = view->document && !mask ? view->document->appearance : CaptureAppearance{};
+                    const float radius = CaptureCornerRadius(box, appearance.radius * view->viewScale);
                     winrt::com_ptr<ID2D1PathGeometry> outline;
+                    winrt::com_ptr<ID2D1RoundedRectangleGeometry> rounded;
                     if (mask && !Intersect(local, selection).Empty()) {
                         const auto geometry = renderer.MaskGeometry(*mask);
                         winrt::com_ptr<ID2D1Factory> factory;
                         drawing->GetFactory(factory.put());
                         winrt::com_ptr<ID2D1RectangleGeometry> rectangle;
                         winrt::check_hresult(factory->CreateRectangleGeometry(box, rectangle.put()));
-                        const auto shade = CombineMask(*factory, *rectangle, *geometry, viewport, D2D1_COMBINE_MODE_EXCLUDE);
-                        drawing->FillGeometry(shade.get(), paint.Ink(Shade, 0.47f));
-                        outline = CombineMask(*factory, *rectangle, *geometry, viewport, D2D1_COMBINE_MODE_INTERSECT);
-                    }
-                    if (view->document) {
-                        if (scaled) {
-                            drawing->SetTransform(viewport);
-                            renderer.DrawAnnotations(*view->document, {});
-                            drawing->SetTransform(D2D1::Matrix3x2F::Identity());
-                        } else {
-                            renderer.DrawAnnotations(*view->document, {local.left, local.top});
+                        if (view->dimOutsideSelection) {
+                            const auto shade = CombineMask(*factory, *rectangle, *geometry, viewport, D2D1_COMBINE_MODE_EXCLUDE);
+                            drawing->FillGeometry(shade.get(), paint.Ink(0, SelectionShadeOpacity));
                         }
+                        outline = CombineMask(*factory, *rectangle, *geometry, viewport, D2D1_COMBINE_MODE_INTERSECT);
+                    } else if (radius > 0 && !Intersect(local, selection).Empty()) {
+                        winrt::com_ptr<ID2D1Factory> factory;
+                        drawing->GetFactory(factory.put());
+                        winrt::check_hresult(factory->CreateRoundedRectangleGeometry(
+                            D2D1::RoundedRect(box, radius, radius), rounded.put()));
+                        if (view->dimOutsideSelection) {
+                            winrt::com_ptr<ID2D1RectangleGeometry> rectangle;
+                            winrt::check_hresult(factory->CreateRectangleGeometry(box, rectangle.put()));
+                            const auto corners = CombineMask(*factory, *rectangle, *rounded,
+                                D2D1::Matrix3x2F::Identity(), D2D1_COMBINE_MODE_EXCLUDE);
+                            drawing->FillGeometry(corners.get(), paint.Ink(0, SelectionShadeOpacity));
+                        }
+                    }
+                    DrawCaptureEffects(*drawing, box, radius, appearance, hdrWhiteNits, view->viewScale);
+                    if (view->document) {
+                        if (rounded) drawing->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), rounded.get()), nullptr);
+                        try {
+                            if (scaled) {
+                                drawing->SetTransform(viewport);
+                                renderer.DrawAnnotations(*view->document, {});
+                                drawing->SetTransform(D2D1::Matrix3x2F::Identity());
+                            } else {
+                                renderer.DrawAnnotations(*view->document, {local.left, local.top});
+                            }
+                        } catch (...) {
+                            drawing->SetTransform(D2D1::Matrix3x2F::Identity());
+                            if (rounded) drawing->PopLayer();
+                            throw;
+                        }
+                        if (rounded) drawing->PopLayer();
                     }
                     if (view->recognizedWords && !selection.Empty()) {
                         const auto paintWord = [&](size_t index, bool selected, bool hovered) {
@@ -410,22 +479,41 @@ void SelectionOverlay::Present(OverlayViewState view) {
                             if (Intersect(visibleWord, {0, 0, local.Width(), local.Height()}).Empty()) return;
                             const auto highlight = ToFloat(visibleWord);
                             if (selected || hovered) {
-                                drawing->FillRectangle(highlight, paint.Ink(Accent, selected ? 0.48f : 0.20f));
+                                const float radius = static_cast<float>(ToPixels(2, dpi));
+                                const auto rounded = D2D1::RoundedRect(highlight, radius, radius);
+                                drawing->FillRoundedRectangle(rounded, paint.Ink(Accent, selected ? 0.38f : 0.16f));
+                                drawing->DrawRoundedRectangle(rounded, paint.Ink(Accent), dpi / 96.f);
+                            } else {
+                                drawing->DrawLine(D2D1::Point2F(highlight.left, highlight.bottom),
+                                                  D2D1::Point2F(highlight.right, highlight.bottom),
+                                                  paint.Ink(Accent, 0.68f), dpi / 96.f);
                             }
-                            drawing->DrawRectangle(highlight, paint.Ink(Accent, selected || hovered ? 1.f : 0.48f), 1.f);
                         };
-                        if (outline) drawing->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), outline.get()), nullptr);
+                        ID2D1Geometry* textClip = outline ? static_cast<ID2D1Geometry*>(outline.get()) : rounded.get();
+                        if (textClip) drawing->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), textClip), nullptr);
                         for (size_t i = 0; i < view->recognizedWords->size(); ++i) {
                             const bool selected = view->textSelection && i >= view->textSelection->first &&
                                                   i <= view->textSelection->second;
                             paintWord(i, selected, view->hoveredWord == i);
                         }
-                        if (outline) drawing->PopLayer();
+                        if (textClip) drawing->PopLayer();
                     }
                     if (!selection.Empty()) {
                         const float stroke = view->borderWidth * dpi / 96.f;
-                        if (outline) drawing->DrawGeometry(outline.get(), paint.Ink(Accent), stroke);
-                        else if (!mask) drawing->DrawRectangle(box, paint.Ink(Accent), stroke);
+                        const float outerStroke = stroke + 2.f * dpi / 96.f;
+                        if (outline) {
+                            drawing->DrawGeometry(outline.get(), paint.Ink(Shade, 0.86f), outerStroke);
+                            drawing->DrawGeometry(outline.get(), paint.Ink(Accent), stroke);
+                        } else if (!mask) {
+                            if (appearance.border != ImageBorder::None) {
+                                DrawCaptureBorder(*drawing, box, radius, appearance.border, hdrWhiteNits,
+                                    appearance.borderWidth * view->viewScale);
+                            } else {
+                                const auto frame = D2D1::RoundedRect(box, radius, radius);
+                                drawing->DrawRoundedRectangle(frame, paint.Ink(Shade, 0.86f), outerStroke);
+                                drawing->DrawRoundedRectangle(frame, paint.Ink(Accent), stroke);
+                            }
+                        }
                         if (view->selectedAnnotation) {
                             drawing->DrawRectangle(ToFloat(Offset(ScaleBounds(*view->selectedAnnotation, view->viewScale),
                                                                  -local.left, -local.top)),
@@ -451,31 +539,37 @@ void SelectionOverlay::Present(OverlayViewState view) {
                     }
                     const auto label = !view->status.empty() ? view->status.c_str()
                         : view->document || !view->showHints ? nullptr
-                        : view->mode == SelectionMode::Freeform ? L"自由选区 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
-                        : view->mode == SelectionMode::MultiWindow ? L"再次点击可移除 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
+                        : view->mode == SelectionMode::Freeform ? L"自由选区 · Tab 切换 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
+                        : view->mode == SelectionMode::MultiWindow ? L"多窗口选区 · 再次点击可移除 · Tab 切换 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
                         : L"矩形选区 · WASD 微移光标 · Ctrl+C 复制 · Tab 切换 · Z 放大镜 · Esc 取消";
                     if (label && cursorHere) {
                         const int gap = ToPixels(12, dpi);
-                        const int width = std::min(screen.work.Width() - 2 * gap,
-                            ToPixels(20 + 12 * static_cast<int>(wcslen(label)), dpi));
-                        const int height = ToPixels(26, dpi);
+                        const int paddingX = ToPixels(10, dpi);
+                        const int paddingY = ToPixels(6, dpi);
+                        const auto size = paint.MeasureHint(*graphics.text, label,
+                            std::min(ToPixels(540, dpi), screen.work.Width() - 2 * gap - 2 * paddingX));
+                        const int width = size.x + 2 * paddingX;
+                        const int height = size.y + 2 * paddingY;
                         const PointPx anchors[]{
                             {screen.work.left + gap, screen.work.top + gap},
                             {screen.work.right - gap - width, screen.work.top + gap},
-                            {screen.work.left + gap, screen.work.bottom - gap - height}
+                            {screen.work.left + gap, screen.work.bottom - gap - height},
+                            {screen.work.right - gap - width, screen.work.bottom - gap - height}
                         };
                         for (const auto position : anchors) {
                             const RectPx hint{position.x, position.y, position.x + width, position.y + height};
-                            if (hint.Empty() || Intersect(hint, screen.work) != hint ||
+                            if (!size.x || !size.y || Intersect(hint, screen.work) != hint ||
                                 !Intersect(hint, panels.info).Empty() || !Intersect(hint, panels.magnifier).Empty() ||
                                 (view->toolbarScreen && !Intersect(hint, *view->toolbarScreen).Empty()) ||
-                                std::ranges::any_of(view->auxiliaryToolbarScreens, [&](RectPx panel) {
-                                    return !Intersect(hint, panel).Empty();
-                                }) || hint.Contains(view->cursorScreen)) continue;
-                            auto card = client(hint);
-                            DrawPanel(*drawing, paint, card, dpi);
-                            card.left += ToPixels(9, dpi);
-                            DrawLabel(*drawing, paint, label, card, Muted);
+                                (view->captureOptionsScreen && !Intersect(hint, *view->captureOptionsScreen).Empty()) ||
+                                (view->adjustmentScreen && !Intersect(hint, *view->adjustmentScreen).Empty()) ||
+                                hint.Contains(view->cursorScreen)) continue;
+                            const auto card = client(hint);
+                            DrawPanel(*drawing, paint, card, dpi, view->statusHighlighted ? Accent : Border);
+                            drawing->DrawTextLayout(D2D1::Point2F(static_cast<float>(card.left + paddingX),
+                                                                 static_cast<float>(card.top + paddingY)),
+                                                    paint.hintLayout.get(), paint.Ink(view->statusHighlighted ? Text : Muted),
+                                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
                             break;
                         }
                     }
@@ -578,6 +672,13 @@ LRESULT CALLBACK SelectionOverlay::WindowProc(HWND window, UINT message, WPARAM 
     case WM_MOUSEMOVE:
         overlay->input_({.kind = OverlayEventKind::Move, .position = point, .window = window,
                          .shift = (wParam & MK_SHIFT) != 0});
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (const auto hovered = WindowFromPoint(position);
+            std::ranges::find(overlay->windows_, hovered) != overlay->windows_.end()) {
+            overlay->input_({.kind = OverlayEventKind::Wheel, .position = point, .window = window,
+                             .wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam)});
+        }
         return 0;
     case WM_LBUTTONUP:
         overlay->input_({.kind = OverlayEventKind::Release, .position = point, .window = window,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "editor/CaptureAppearance.h"
 #include "editor/SelectionInteraction.h"
 
 #include <filesystem>
@@ -16,7 +17,7 @@ struct Hotkey {
 enum class QuickSaveFormat { Png, Jpeg };
 enum class RecordingAudio { Silent, System, Microphone, Both };
 enum class CaptureDelay { Immediate, Seconds3, Seconds5, Seconds10 };
-enum class AfterCaptureMode { Editor, ChooseAction };
+enum class AfterCaptureMode { Editor, ChooseAction, Copy, QuickSave, Pin };
 enum class SelectionBorder { Thin, Standard, Thick };
 
 unsigned CaptureDelaySeconds(CaptureDelay delay) noexcept;
@@ -34,6 +35,9 @@ struct Settings {
     bool keepEditingAfterOutput{true};
     bool showHints{true};
     SelectionBorder selectionBorder{SelectionBorder::Standard};
+    bool copyRecognizedTextDirectly{};
+    ImageBorder pinBorder{ImageBorder::Blue};
+    std::optional<CaptureAppearance> captureAppearance;
     bool operator==(const Settings&) const = default;
 };
 

@@ -2,6 +2,7 @@
 
 #include <d2d1_3helper.h>
 #include <d2d1effects_2.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,36 +46,58 @@ std::vector<std::byte> Premultiply(const CpuImage& image) {
     return result;
 }
 
-void DrawHdr(ID2D1DeviceContext* context, ID2D1Bitmap1* bitmap, const CapturedTile& tile,
-             PointPx destination, RectPx region) {
-    winrt::com_ptr<ID2D1ColorContext> scRgb;
-    winrt::com_ptr<ID2D1ColorContext> sRgb;
-    winrt::check_hresult(context->CreateColorContext(D2D1_COLOR_SPACE_SCRGB, nullptr, 0, scRgb.put()));
-    winrt::check_hresult(context->CreateColorContext(D2D1_COLOR_SPACE_SRGB, nullptr, 0, sRgb.put()));
-
-    winrt::com_ptr<ID2D1Effect> tone;
-    winrt::check_hresult(context->CreateEffect(CLSID_D2D1HdrToneMap, tone.put()));
-    tone->SetInput(0, bitmap);
-    winrt::check_hresult(tone->SetValue(D2D1_HDRTONEMAP_PROP_INPUT_MAX_LUMINANCE, tile.peakNits));
-    winrt::check_hresult(tone->SetValue(D2D1_HDRTONEMAP_PROP_OUTPUT_MAX_LUMINANCE, 80.0f));
-    winrt::check_hresult(tone->SetValue(D2D1_HDRTONEMAP_PROP_DISPLAY_MODE, D2D1_HDRTONEMAP_DISPLAY_MODE_SDR));
-
-    winrt::com_ptr<ID2D1Effect> white;
-    winrt::check_hresult(context->CreateEffect(CLSID_D2D1WhiteLevelAdjustment, white.put()));
-    white->SetInputEffect(0, tone.get());
-    winrt::check_hresult(white->SetValue(D2D1_WHITELEVELADJUSTMENT_PROP_INPUT_WHITE_LEVEL, 80.0f));
-    winrt::check_hresult(white->SetValue(D2D1_WHITELEVELADJUSTMENT_PROP_OUTPUT_WHITE_LEVEL, 80.0f));
-
+winrt::com_ptr<ID2D1Effect> ColorConversion(ID2D1DeviceContext* context, D2D1_COLOR_SPACE from, D2D1_COLOR_SPACE to) {
+    winrt::com_ptr<ID2D1ColorContext> source;
+    winrt::com_ptr<ID2D1ColorContext> destination;
+    winrt::check_hresult(context->CreateColorContext(from, nullptr, 0, source.put()));
+    winrt::check_hresult(context->CreateColorContext(to, nullptr, 0, destination.put()));
     winrt::com_ptr<ID2D1Effect> color;
     winrt::check_hresult(context->CreateEffect(CLSID_D2D1ColorManagement, color.put()));
-    color->SetInputEffect(0, white.get());
-    winrt::check_hresult(color->SetValue(D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, scRgb.get()));
-    winrt::check_hresult(color->SetValue(D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, sRgb.get()));
-    const auto target = PointF(destination);
-    const auto source = RectF(region);
-    context->DrawImage(color.get(), &target, &source, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    winrt::check_hresult(color->SetValue(D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, source.get()));
+    winrt::check_hresult(color->SetValue(D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, destination.get()));
+    return color;
 }
 
+// HDR desktop captures already include the monitor's SDR white boost in scRGB.
+void DrawConverted(ID2D1DeviceContext* context, ID2D1Bitmap1* bitmap, float inputWhite, float outputWhite,
+                   bool toHdr, PointPx destination, RectPx region) {
+    winrt::com_ptr<ID2D1Effect> white;
+    const float gain = outputWhite / inputWhite;
+    const auto matrix = D2D1::Matrix5x4F(
+        gain, 0, 0, 0,
+        0, gain, 0, 0,
+        0, 0, gain, 0,
+        0, 0, 0, 1,
+        0, 0, 0, 0);
+    winrt::check_hresult(context->CreateEffect(CLSID_D2D1ColorMatrix, white.put()));
+    winrt::check_hresult(white->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, matrix));
+    auto color = toHdr ? ColorConversion(context, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SCRGB)
+                       : ColorConversion(context, D2D1_COLOR_SPACE_SCRGB, D2D1_COLOR_SPACE_SRGB);
+    constexpr auto precision = D2D1_BUFFER_PRECISION_16BPC_FLOAT;
+    if (context->IsBufferPrecisionSupported(precision)) {
+        winrt::check_hresult(white->SetValue(D2D1_PROPERTY_PRECISION, precision));
+        if (toHdr) winrt::check_hresult(color->SetValue(D2D1_PROPERTY_PRECISION, precision));
+    }
+    if (toHdr) {
+        color->SetInput(0, bitmap);
+        white->SetInputEffect(0, color.get());
+    } else {
+        white->SetInput(0, bitmap);
+        color->SetInputEffect(0, white.get());
+    }
+    const auto target = PointF(destination);
+    const auto source = RectF(region);
+    context->DrawImage(toHdr ? white.get() : color.get(), &target, &source, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+}
+
+}
+
+D2D1_COLOR_F PreviewColor(D2D1_COLOR_F color, float hdrWhiteNits) noexcept {
+    if (hdrWhiteNits <= 0.0f) return color;
+    const auto linear = [scale = hdrWhiteNits / 80.0f](float channel) {
+        return scale * (channel <= 0.04045f ? channel / 12.92f : std::pow((channel + 0.055f) / 1.055f, 2.4f));
+    };
+    return D2D1::ColorF(linear(color.r), linear(color.g), linear(color.b), color.a);
 }
 
 CpuImage CpuImage::Allocate(int width, int height) {
@@ -106,12 +129,12 @@ RectPx ImageBounds(const ImageSource& source) noexcept {
     return image ? RectPx{0, 0, image->width, image->height} : RectPx{};
 }
 
-bool CompositionSurface::Matches(const GraphicsDevice& graphics, UINT width, UINT height) const noexcept {
-    return generation_ == graphics.generation && width_ == width && height_ == height && bitmap_;
+bool CompositionSurface::Matches(const GraphicsDevice& graphics, UINT width, UINT height, DXGI_FORMAT format) const noexcept {
+    return generation_ == graphics.generation && width_ == width && height_ == height && format_ == format && bitmap_;
 }
 
-void CompositionSurface::Resize(GraphicsDevice& graphics, HWND window, UINT width, UINT height) {
-    if (Matches(graphics, width, height)) {
+void CompositionSurface::Resize(GraphicsDevice& graphics, HWND window, UINT width, UINT height, DXGI_FORMAT format) {
+    if (Matches(graphics, width, height, format)) {
         return;
     }
     if (!width || !height || !IsWindow(window)) {
@@ -121,7 +144,7 @@ void CompositionSurface::Resize(GraphicsDevice& graphics, HWND window, UINT widt
     if (target_ && generation_ == graphics.generation) {
         graphics.d2d->SetTarget(nullptr);
         bitmap_ = nullptr;
-        winrt::check_hresult(swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
+        winrt::check_hresult(swapChain_->ResizeBuffers(0, width, height, format, 0));
     } else {
         bitmap_ = nullptr;
         visual_ = nullptr;
@@ -130,7 +153,7 @@ void CompositionSurface::Resize(GraphicsDevice& graphics, HWND window, UINT widt
         DXGI_SWAP_CHAIN_DESC1 description{};
         description.Width = width;
         description.Height = height;
-        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        description.Format = format;
         description.SampleDesc.Count = 1;
         description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         description.BufferCount = 2;
@@ -146,14 +169,24 @@ void CompositionSurface::Resize(GraphicsDevice& graphics, HWND window, UINT widt
         winrt::check_hresult(graphics.composition->Commit());
     }
 
+    if (const auto chain = swapChain_.try_as<IDXGISwapChain3>()) {
+        const auto color = format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        UINT support{};
+        if (SUCCEEDED(chain->CheckColorSpaceSupport(color, &support)) &&
+            (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+            winrt::check_hresult(chain->SetColorSpace1(color));
+        }
+    }
     winrt::com_ptr<IDXGISurface> surface;
     winrt::check_hresult(swapChain_->GetBuffer(0, IID_PPV_ARGS(surface.put())));
     bitmap_ = WrapSurface(graphics.d2d.get(), surface.get(),
                           D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                          DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+                          format, D2D1_ALPHA_MODE_PREMULTIPLIED);
     generation_ = graphics.generation;
     width_ = width;
     height_ = height;
+    format_ = format;
 }
 
 void CompositionSurface::Begin(GraphicsDevice& graphics) {
@@ -187,9 +220,12 @@ void ImageRenderer::DrawBase(const ImageSource& source, RectPx crop) {
             const auto surface = tile.texture.as<IDXGISurface>();
             const auto bitmap = WrapSurface(context_, surface.get(), D2D1_BITMAP_OPTIONS_NONE,
                                             tile.format, D2D1_ALPHA_MODE_IGNORE);
-            if (tile.format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                DrawHdr(context_, bitmap.get(), tile,
-                        {placement.destination.left, placement.destination.top}, placement.source);
+            const bool hdrTile = tile.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            const bool hdrPreview = hdrWhiteNits_ > 0.0f;
+            if (hdrTile != hdrPreview) {
+                DrawConverted(context_, bitmap.get(), hdrTile ? tile.sdrWhiteNits : 80.0f,
+                    hdrPreview ? hdrWhiteNits_ : 80.0f, hdrPreview,
+                    {placement.destination.left, placement.destination.top}, placement.source);
             } else {
                 const auto destination = RectF(placement.destination);
                 const auto rectangle = RectF(placement.source);
@@ -214,6 +250,11 @@ void ImageRenderer::DrawBase(const ImageSource& source, RectPx crop) {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
     winrt::check_hresult(context_->CreateBitmap(D2D1::SizeU(image.width, image.height), premultiplied.data(),
                                                static_cast<UINT32>(image.stride), &properties, bitmap.put()));
+    if (hdrWhiteNits_ > 0.0f) {
+        DrawConverted(context_, bitmap.get(), 80.0f, hdrWhiteNits_, true,
+                      {region.left - crop.left, region.top - crop.top}, region);
+        return;
+    }
     const auto destination = RectF(Offset(region, -crop.left, -crop.top));
     const auto rectangle = RectF(region);
     context_->DrawBitmap(bitmap.get(), &destination, 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &rectangle);
@@ -289,7 +330,8 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
         return;
     }
     if (shape.tool == AnnotationTool::Text) {
-        DrawText(shape.text, AnnotationBounds(shape), std::max(14.0f, shape.width * 6), Color(shape.color));
+        DrawText(shape.text, AnnotationBounds(shape), std::max(14.0f, shape.width * 6),
+                 PreviewColor(Color(shape.color), hdrWhiteNits_));
         return;
     }
     const auto first = PointF(shape.points.front());
@@ -301,7 +343,7 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
         return;
     }
 
-    auto color = Color(shape.color);
+    auto color = PreviewColor(Color(shape.color), hdrWhiteNits_);
     if (shape.tool == AnnotationTool::Highlighter) {
         color.a = 0.36f;
     }
@@ -357,7 +399,7 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
         context_->FillEllipse(D2D1::Ellipse(first, radius, radius), brush.get());
         const auto brightness = 213u * shape.color.red + 715u * shape.color.green + 72u * shape.color.blue;
         const auto ink = brightness >= 178000u ? D2D1::ColorF::Black : D2D1::ColorF::White;
-        DrawText(shape.text, AnnotationBounds(shape), radius * 1.2f, D2D1::ColorF(ink), true);
+        DrawText(shape.text, AnnotationBounds(shape), radius * 1.2f, PreviewColor(D2D1::ColorF(ink), hdrWhiteNits_), true);
         break;
     }
     default:
@@ -378,7 +420,8 @@ void ImageRenderer::DrawMosaic(const ImageSource& source, RectPx rect, unsigned 
     winrt::com_ptr<ID2D1DeviceContext> mosaic;
     winrt::check_hresult(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mosaic.put()));
     const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        D2D1::PixelFormat(hdrWhiteNits_ > 0.0f ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM,
+                         D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
     winrt::com_ptr<ID2D1Bitmap1> bitmap;
     winrt::check_hresult(mosaic->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0, &properties, bitmap.put()));
     mosaic->SetTarget(bitmap.get());
@@ -387,7 +430,7 @@ void ImageRenderer::DrawMosaic(const ImageSource& source, RectPx rect, unsigned 
                                                  static_cast<float>(height) / rect.Height()));
     mosaic->BeginDraw();
     mosaic->Clear(D2D1::ColorF(0, 0.0f));
-    ImageRenderer renderer(graphics_);
+    ImageRenderer renderer(graphics_, hdrWhiteNits_);
     renderer.context_ = mosaic.get();
     try {
         renderer.DrawBase(source, rect);
@@ -415,15 +458,59 @@ void ImageRenderer::DrawText(const std::wstring& text, RectPx box, float size,
     context_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), format.get(), RectF(box), brush.get());
 }
 
+float CaptureCornerRadius(D2D1_RECT_F box, float radius) noexcept {
+    return std::min(radius, std::min(box.right - box.left, box.bottom - box.top) / 2.f);
+}
+
+void DrawCaptureEffects(ID2D1DeviceContext& drawing, D2D1_RECT_F box, float radius,
+                        CaptureAppearance appearance, float hdrWhiteNits, float scale) {
+    if (!AppearancePadding(appearance)) return;
+    winrt::com_ptr<ID2D1SolidColorBrush> brush;
+    winrt::check_hresult(drawing.CreateSolidColorBrush(D2D1::ColorF(0), brush.put()));
+    const auto fade = [&](int padding, float peak) {
+        // Paint only the band outside the crop so the original edge colors stay intact.
+        drawing.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        for (int ring = 0; ring < padding; ++ring) {
+            const float spread = (ring + 0.5f) * scale;
+            const float falloff = 1.f - (ring + 0.5f) / padding;
+            brush->SetOpacity(falloff * falloff * peak);
+            const auto outside = D2D1::RectF(box.left - spread, box.top - spread, box.right + spread, box.bottom + spread);
+            drawing.DrawRoundedRectangle(D2D1::RoundedRect(outside, radius + spread, radius + spread), brush.get(), scale);
+        }
+    };
+    const auto antialias = drawing.GetAntialiasMode();
+    fade(static_cast<int>(appearance.shadow), 0.56f);
+    if (appearance.border != ImageBorder::None) {
+        brush->SetColor(PreviewColor(D2D1::ColorF(ImageBorderColors[static_cast<size_t>(appearance.border)]), hdrWhiteNits));
+        fade(BorderGlowPadding(appearance), 0.82f);
+    }
+    drawing.SetAntialiasMode(antialias);
+}
+
+void DrawCaptureBorder(ID2D1DeviceContext& drawing, D2D1_RECT_F box, float radius,
+                       ImageBorder border, float hdrWhiteNits, float width) {
+    if (border == ImageBorder::None) return;
+    width = std::min(width, 2.f * CaptureCornerRadius(box, width));
+    const float inset = width / 2.f;
+    box = D2D1::RectF(box.left + inset, box.top + inset, box.right - inset, box.bottom - inset);
+    radius = std::max(0.f, radius - inset);
+    winrt::com_ptr<ID2D1SolidColorBrush> ink;
+    const auto color = D2D1::ColorF(ImageBorderColors[static_cast<size_t>(border)]);
+    winrt::check_hresult(drawing.CreateSolidColorBrush(PreviewColor(color, hdrWhiteNits), ink.put()));
+    drawing.DrawRoundedRectangle(D2D1::RoundedRect(box, radius, radius), ink.get(), width);
+}
+
 Result<CpuImage> ImageRenderer::Render(const ImageSource& source, RectPx crop, const DocumentView* document,
                                        RenderContent content) {
-    if (!FitsImageLimits(crop)) {
+    const auto output = document && content == RenderContent::Composited && !document->mask
+        ? DecoratedBounds(crop, document->appearance) : crop;
+    if (!FitsImageLimits(crop) || !FitsImageLimits(output)) {
         return Failure{E_INVALIDARG, L"选区为空或过大，请调整选区。"};
     }
     try {
         D3D11_TEXTURE2D_DESC description{};
-        description.Width = static_cast<UINT>(crop.Width());
-        description.Height = static_cast<UINT>(crop.Height());
+        description.Width = static_cast<UINT>(output.Width());
+        description.Height = static_cast<UINT>(output.Height());
         description.MipLevels = 1;
         description.ArraySize = 1;
         description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -451,7 +538,7 @@ Result<CpuImage> ImageRenderer::Render(const ImageSource& source, RectPx crop, c
         context_->SetTarget(nullptr);
         winrt::check_hresult(result);
 
-        auto image = CpuImage::Allocate(crop.Width(), crop.Height());
+        auto image = CpuImage::Allocate(output.Width(), output.Height());
         description.Usage = D3D11_USAGE_STAGING;
         description.BindFlags = 0;
         description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -493,22 +580,56 @@ Result<CpuImage> ImageRenderer::DetachBase(const ImageSource& source, RectPx cro
 }
 
 Result<CpuImage> ImageRenderer::RenderSdr(const DocumentView& view) {
-    return RenderDocument(view, RenderContent::Composited);
+    return Render(view.source, view.crop, &view, RenderContent::Composited);
 }
 
 void ImageRenderer::DrawDocument(const DocumentView& view, RenderContent content) {
+    const auto appearance = content == RenderContent::Composited ? view.appearance : CaptureAppearance{};
+    const auto padding = static_cast<float>(view.mask ? 0 : AppearancePadding(appearance));
+    const auto box = D2D1::RectF(0, 0, static_cast<float>(view.crop.Width()), static_cast<float>(view.crop.Height()));
+    const float radius = CaptureCornerRadius(box, static_cast<float>(appearance.radius));
+    D2D1_MATRIX_3X2_F saved{};
+    context_->GetTransform(&saved);
     const auto mask = view.mask ? MaskGeometry(*view.mask) : nullptr;
+    winrt::com_ptr<ID2D1RoundedRectangleGeometry> clip;
+    if (!mask && (padding || radius)) {
+        winrt::com_ptr<ID2D1Factory> factory;
+        context_->GetFactory(factory.put());
+        winrt::check_hresult(factory->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(box, radius, radius), clip.put()));
+    }
+    if (padding) context_->SetTransform(D2D1::Matrix3x2F::Translation(padding, padding) * saved);
     if (mask) context_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), mask.get(),
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Translation(
             -static_cast<float>(view.crop.left), -static_cast<float>(view.crop.top))), nullptr);
     try {
-        DrawBase(view.source, view.crop);
-        if (content == RenderContent::Composited) DrawAnnotations(view, {view.crop.left, view.crop.top}, false);
+        if (padding) DrawCaptureEffects(*context_, box, radius, appearance, hdrWhiteNits_);
+        if (clip) context_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), clip.get()), nullptr);
+        try {
+            DrawBase(view.source, view.crop);
+            if (content == RenderContent::Composited) DrawAnnotations(view, {view.crop.left, view.crop.top}, false);
+        } catch (...) {
+            if (clip) context_->PopLayer();
+            throw;
+        }
+        if (clip) context_->PopLayer();
+        if (mask && appearance.border != ImageBorder::None) {
+            winrt::com_ptr<ID2D1SolidColorBrush> ink;
+            const auto color = D2D1::ColorF(ImageBorderColors[static_cast<size_t>(appearance.border)]);
+            winrt::check_hresult(context_->CreateSolidColorBrush(color, ink.put()));
+            context_->SetTransform(D2D1::Matrix3x2F::Translation(
+                -static_cast<float>(view.crop.left), -static_cast<float>(view.crop.top)) * saved);
+            context_->DrawGeometry(mask.get(), ink.get(), appearance.borderWidth * 2.f);
+        } else if (!mask) {
+            DrawCaptureBorder(*context_, box, radius, appearance.border, hdrWhiteNits_, static_cast<float>(appearance.borderWidth));
+        }
     } catch (...) {
         if (mask) context_->PopLayer();
+        context_->SetTransform(saved);
         throw;
     }
     if (mask) context_->PopLayer();
+    context_->SetTransform(saved);
 }
 
 Result<CpuImage> ImageRenderer::RenderDocument(const DocumentView& view, RenderContent content) {

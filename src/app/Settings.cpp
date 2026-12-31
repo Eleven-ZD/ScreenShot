@@ -6,6 +6,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 
@@ -115,12 +116,23 @@ Settings LoadSettings(const std::filesystem::path& path) {
             settings.quickSaveFormat = ReadChoice(json, L"quickSaveFormat", settings.quickSaveFormat, QuickSaveFormat::Jpeg);
             settings.recordingAudio = ReadChoice(json, L"recordingAudio", settings.recordingAudio, RecordingAudio::Both);
             settings.captureDelay = ReadChoice(json, L"captureDelay", settings.captureDelay, CaptureDelay::Seconds10);
-            settings.afterCapture = ReadChoice(json, L"afterCapture", settings.afterCapture, AfterCaptureMode::ChooseAction);
+            settings.afterCapture = ReadChoice(json, L"afterCapture", settings.afterCapture, AfterCaptureMode::Pin);
             settings.snapToWindows = ReadFlag(json, L"snapToWindows", settings.snapToWindows);
             settings.showMagnifier = ReadFlag(json, L"showMagnifier", settings.showMagnifier);
             settings.keepEditingAfterOutput = ReadFlag(json, L"keepEditingAfterOutput", settings.keepEditingAfterOutput);
             settings.showHints = ReadFlag(json, L"showHints", settings.showHints);
+            settings.copyRecognizedTextDirectly = ReadFlag(json, L"copyRecognizedTextDirectly", settings.copyRecognizedTextDirectly);
             settings.selectionBorder = ReadChoice(json, L"selectionBorder", settings.selectionBorder, SelectionBorder::Thick);
+            settings.pinBorder = ReadChoice(json, L"pinBorder", settings.pinBorder, ImageBorder::Blue);
+            if (const auto value = Field(json, L"captureAppearance", JsonValueType::Object)) {
+                const auto look = value.GetObject();
+                settings.captureAppearance = CaptureAppearance{
+                    ReadChoice(look, L"radius", 0, MaxCaptureRadius),
+                    ReadChoice(look, L"shadow", 0u, static_cast<unsigned>(MaxCaptureShadow)),
+                    ReadChoice(look, L"border", ImageBorder::None, ImageBorder::Blue),
+                    std::max(1u, ReadChoice(look, L"borderWidth", 2u, static_cast<unsigned>(MaxCaptureBorder)))
+                };
+            }
         }
     } catch (const winrt::hresult_error&) {
         // A broken settings file leaves the defaults available in the tray.
@@ -154,7 +166,17 @@ HRESULT SaveSettings(const std::filesystem::path& path, const Settings& settings
         json.Insert(L"showMagnifier", JsonValue::CreateBooleanValue(settings.showMagnifier));
         json.Insert(L"keepEditingAfterOutput", JsonValue::CreateBooleanValue(settings.keepEditingAfterOutput));
         json.Insert(L"showHints", JsonValue::CreateBooleanValue(settings.showHints));
+        json.Insert(L"copyRecognizedTextDirectly", JsonValue::CreateBooleanValue(settings.copyRecognizedTextDirectly));
         json.Insert(L"selectionBorder", JsonValue::CreateNumberValue(static_cast<int>(settings.selectionBorder)));
+        json.Insert(L"pinBorder", JsonValue::CreateNumberValue(static_cast<int>(settings.pinBorder)));
+        if (const auto appearance = settings.captureAppearance) {
+            JsonObject look;
+            look.Insert(L"radius", JsonValue::CreateNumberValue(appearance->radius));
+            look.Insert(L"shadow", JsonValue::CreateNumberValue(appearance->shadow));
+            look.Insert(L"border", JsonValue::CreateNumberValue(static_cast<int>(appearance->border)));
+            look.Insert(L"borderWidth", JsonValue::CreateNumberValue(appearance->borderWidth));
+            json.Insert(L"captureAppearance", look);
+        }
 
         auto result = AtomicFile::Create(path);
         if (const auto* failure = std::get_if<Failure>(&result)) {

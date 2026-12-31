@@ -17,8 +17,9 @@ struct CapturedTile {
     RectPx bounds;
     winrt::com_ptr<ID3D11Texture2D> texture;
     DXGI_FORMAT format{};
-    float peakNits{1000.0f};
+    float sdrWhiteNits{80.0f};
     int64_t timestamp100ns{};
+    HMONITOR monitor{};
 };
 
 /// Owns copies of the captured textures independently of WGC frame pools.

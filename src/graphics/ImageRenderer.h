@@ -6,11 +6,21 @@
 
 namespace screenshot {
 
+/// Convert an sRGB brush to the HDR preview's linear working space when needed.
+D2D1_COLOR_F PreviewColor(D2D1_COLOR_F color, float hdrWhiteNits) noexcept;
+
+float CaptureCornerRadius(D2D1_RECT_F box, float radius) noexcept;
+void DrawCaptureEffects(ID2D1DeviceContext& drawing, D2D1_RECT_F box, float radius,
+                        CaptureAppearance appearance, float hdrWhiteNits, float scale = 1.f);
+void DrawCaptureBorder(ID2D1DeviceContext& drawing, D2D1_RECT_F box, float radius,
+                       ImageBorder border, float hdrWhiteNits, float width);
+
 /// Manage a DirectComposition presentation surface on the graphics thread.
 class CompositionSurface {
 public:
-    bool Matches(const GraphicsDevice& graphics, UINT width, UINT height) const noexcept;
-    void Resize(GraphicsDevice& graphics, HWND window, UINT width, UINT height);
+    bool Matches(const GraphicsDevice& graphics, UINT width, UINT height, DXGI_FORMAT format) const noexcept;
+    void Resize(GraphicsDevice& graphics, HWND window, UINT width, UINT height,
+                DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM);
     void Begin(GraphicsDevice& graphics);
     void Present(GraphicsDevice& graphics);
 
@@ -22,13 +32,15 @@ private:
     uint64_t generation_{};
     UINT width_{};
     UINT height_{};
+    DXGI_FORMAT format_{DXGI_FORMAT_UNKNOWN};
 };
 
 enum class RenderContent { OriginalOnly, Composited };
 
 class ImageRenderer {
 public:
-    explicit ImageRenderer(GraphicsDevice& graphics) : graphics_(graphics), context_(graphics.d2d.get()) {}
+    explicit ImageRenderer(GraphicsDevice& graphics, float hdrWhiteNits = 0)
+        : graphics_(graphics), context_(graphics.d2d.get()), hdrWhiteNits_(hdrWhiteNits) {}
 
     /// Draw an image-local crop at the origin of the active drawing target.
     void DrawBase(const ImageSource& source, RectPx crop);
@@ -56,6 +68,7 @@ private:
 
     GraphicsDevice& graphics_;
     ID2D1DeviceContext* context_;
+    float hdrWhiteNits_{};
     std::array<winrt::com_ptr<ID2D1StrokeStyle>, 3> strokeStyles_;
 };
 
