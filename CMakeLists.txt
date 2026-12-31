@@ -54,7 +54,7 @@ target_sources(ScreenshotCore PRIVATE
     src/ui/SelectionOverlay.cpp
 )
 target_link_libraries(ScreenshotCore PUBLIC
-    windowsapp ole32 shell32 user32 gdi32 uuid comctl32 dwmapi shcore imm32 uiautomationcore
+    windowsapp ole32 shell32 user32 gdi32 uuid comctl32 comdlg32 dwmapi shcore imm32 uiautomationcore
     d3d11 dxgi dxguid d2d1 dwrite dcomp windowscodecs shlwapi mfplat mfreadwrite mfuuid mf ksuser
 )
 

@@ -88,14 +88,17 @@ Result<RecognitionResult> ReadText(const RecognitionRequest& request, const Rast
     if (text) result.text = winrt::to_hstring(text.get()).c_str();
     const std::unique_ptr<tesseract::ResultIterator> words(engine.GetIterator());
     if (!words) return result;
+    unsigned line = 0;
     do {
+        if (words->IsAtBeginningOf(tesseract::RIL_TEXTLINE)) ++line;
         const std::unique_ptr<char[]> word(words->GetUTF8Text(tesseract::RIL_WORD));
         int l{}, t{}, r{}, b{};
         if (word && words->BoundingBox(tesseract::RIL_WORD, &l, &t, &r, &b)) {
             const auto bounds = Intersect({l * raster.scale, t * raster.scale, r * raster.scale, b * raster.scale},
                                           {0, 0, request.pixels.width, request.pixels.height});
             result.locations.push_back({winrt::to_hstring(word.get()).c_str(), bounds,
-                                        words->Confidence(tesseract::RIL_WORD)});
+                                        words->Confidence(tesseract::RIL_WORD), line,
+                                        std::clamp(words->BlanksBeforeWord(), 0, 16)});
         }
     } while (!stop.stop_requested() && words->Next(tesseract::RIL_WORD));
     if (stop.stop_requested()) return Failure{E_ABORT, L"识别已取消。"};

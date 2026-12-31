@@ -68,6 +68,7 @@ void SettingsRoundTrip() {
     settings.showMagnifier = false;
     settings.keepEditingAfterOutput = false;
     settings.showHints = false;
+    settings.selectionBorder = SelectionBorder::Thick;
     Check(SUCCEEDED(SaveSettings(path, settings)), "settings save failed");
     Check(LoadSettings(path) == settings, "all settings and Unicode folder should round trip");
 }
@@ -79,7 +80,8 @@ void SettingsUpgrade() {
     std::ofstream(path) << R"({"version":1,"captureHotkey":{"modifiers":3,"virtualKey":70},"saveDirectory":"C:/Shots"})";
     auto result = LoadSettings(path);
     Check(result.captureHotkey == Hotkey{3, 'F'} && result.saveDirectory == L"C:/Shots", "legacy settings were lost");
-    Check(result.keepEditingAfterOutput && result.showMagnifier, "legacy file should get new defaults");
+    Check(result.keepEditingAfterOutput && result.showMagnifier && result.selectionBorder == SelectionBorder::Standard,
+          "legacy file should get new defaults");
     std::ofstream(path) << R"({"version":2,"captureHotkey":{"modifiers":"invalid","virtualKey":70},"quickSaveFormat":88,"showMagnifier":false})";
     result = LoadSettings(path);
     Check(result.captureHotkey == Hotkey{} && result.quickSaveFormat == QuickSaveFormat::Png && !result.showMagnifier,

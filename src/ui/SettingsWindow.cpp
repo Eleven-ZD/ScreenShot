@@ -17,7 +17,7 @@ constexpr wchar_t WindowClass[] = L"ScreenshotTool.Settings";
 enum : UINT {
     GeneralPage = 100, CapturePage, SavePage, RecordingPage, HintsPage, SaveCommand, ResetCommand, Status,
     HotkeyLabel, HotkeyField, HotkeyHint, FolderLabel, FolderField, BrowseCommand, OpenFolderCommand,
-    ModeLabel, ModeValue, SnapLabel, SnapValue, ZoomLabel, ZoomValue, FormatLabel, FormatValue,
+    ModeLabel, ModeValue, SnapLabel, SnapValue, ZoomLabel, ZoomValue, BorderLabel, BorderValue, FormatLabel, FormatValue,
     KeepLabel, KeepValue, AfterLabel, AfterValue, DelayLabel, DelayValue, AudioLabel, AudioValue, AudioHint, HintsLabel, HintsValue,
     SectionHeading
 };
@@ -38,6 +38,7 @@ constexpr COLORREF SettingsColor(unsigned color) noexcept {
     return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
 }
 constexpr std::array<const wchar_t*, 3> Modes{L"矩形选区", L"自由选区", L"多窗口选区"};
+constexpr std::array<const wchar_t*, 3> Borders{L"细 · 2 px", L"标准 · 3 px", L"粗 · 4 px"};
 constexpr std::array<const wchar_t*, 2> Formats{L"PNG", L"JPEG"};
 constexpr std::array<const wchar_t*, 4> Audio{L"静音", L"系统声音", L"麦克风", L"系统声音和麦克风"};
 constexpr std::array<const wchar_t*, 2> After{L"进入标注", L"弹出操作菜单"};
@@ -142,6 +143,8 @@ void SettingsWindow::CreateControls() {
     style_.Button(L"", SnapValue);
     label(ZoomLabel, L"像素放大镜");
     style_.Button(L"", ZoomValue);
+    label(BorderLabel, L"选区边框");
+    style_.Button(L"", BorderValue);
     label(FormatLabel, L"快速保存格式");
     style_.Button(L"", FormatValue);
     label(KeepLabel, L"复制或保存后继续编辑");
@@ -196,7 +199,7 @@ void SettingsWindow::Layout() {
     const int insideRight = card_.right - px(16);
     const int insideWidth = std::max(1, insideRight - left);
     const int top = card_.top + px(50);
-    const int row = std::clamp((card_.bottom - top - px(10)) / 5, px(18), px(38));
+    const int row = std::clamp((card_.bottom - top - px(10)) / (page_ == CapturePage ? 6 : 5), px(18), px(38));
     const int valueWidth = std::min(px(198), insideWidth * 46 / 100);
     const auto option = [&](UINT label, UINT button, int y) {
         move(label, left, y + px(4), insideWidth - valueWidth - px(8), row - px(4));
@@ -210,8 +213,9 @@ void SettingsWindow::Layout() {
     option(ModeLabel, ModeValue, top);
     option(SnapLabel, SnapValue, top + row);
     option(ZoomLabel, ZoomValue, top + 2 * row);
-    option(AfterLabel, AfterValue, top + 3 * row);
-    option(DelayLabel, DelayValue, top + 4 * row);
+    option(BorderLabel, BorderValue, top + 3 * row);
+    option(AfterLabel, AfterValue, top + 4 * row);
+    option(DelayLabel, DelayValue, top + 5 * row);
 
     move(FolderLabel, left, top, insideWidth, std::min(px(20), row));
     move(FolderField, left, top + row + px(2), insideWidth - px(85), std::min(px(26), row - px(2)));
@@ -260,6 +264,7 @@ void SettingsWindow::ShowPage(UINT page) {
         ShowWindow(GetDlgItem(window_, id), page_ == FieldPage(id) ? SW_SHOWNA : SW_HIDE);
     }
     SetDlgItemTextW(window_, SectionHeading, PageNames[page_ - GeneralPage]);
+    if (page_ != previous) Layout();
     for (const auto id : {previous, page_}) {
         if (const auto button = GetDlgItem(window_, id)) InvalidateRect(button, nullptr, FALSE);
     }
@@ -288,6 +293,7 @@ void SettingsWindow::Refresh() {
     SetDlgItemTextW(window_, ModeValue, Modes[static_cast<size_t>(draft_.selectionMode)]);
     SetDlgItemTextW(window_, SnapValue, Flags[draft_.snapToWindows]);
     SetDlgItemTextW(window_, ZoomValue, Flags[draft_.showMagnifier]);
+    SetDlgItemTextW(window_, BorderValue, Borders[static_cast<size_t>(draft_.selectionBorder)]);
     SetDlgItemTextW(window_, FormatValue, Formats[static_cast<size_t>(draft_.quickSaveFormat)]);
     SetDlgItemTextW(window_, KeepValue, Flags[draft_.keepEditingAfterOutput]);
     SetDlgItemTextW(window_, AfterValue, After[static_cast<size_t>(draft_.afterCapture)]);
@@ -316,6 +322,7 @@ void SettingsWindow::Choose(UINT command) {
     case AudioValue: choices = Audio; current = static_cast<size_t>(draft_.recordingAudio); break;
     case SnapValue: choices = Flags; current = draft_.snapToWindows; break;
     case ZoomValue: choices = Flags; current = draft_.showMagnifier; break;
+    case BorderValue: choices = Borders; current = static_cast<size_t>(draft_.selectionBorder); break;
     case KeepValue: choices = Flags; current = draft_.keepEditingAfterOutput; break;
     case HintsValue: choices = Flags; current = draft_.showHints; break;
     default: return;
@@ -339,6 +346,7 @@ void SettingsWindow::Choose(UINT command) {
     case AudioValue: draft_.recordingAudio = static_cast<RecordingAudio>(value); break;
     case SnapValue: draft_.snapToWindows = value != 0; break;
     case ZoomValue: draft_.showMagnifier = value != 0; break;
+    case BorderValue: draft_.selectionBorder = static_cast<SelectionBorder>(value); break;
     case KeepValue: draft_.keepEditingAfterOutput = value != 0; break;
     case HintsValue: draft_.showHints = value != 0; break;
     }

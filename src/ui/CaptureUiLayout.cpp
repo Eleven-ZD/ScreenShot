@@ -9,7 +9,7 @@
 namespace screenshot {
 
 bool ToolbarLayout::SameControls(const ToolbarLayout& other) const noexcept {
-    return direct == other.direct && overflow == other.overflow && more == other.more &&
+    return direct == other.direct && overflow == other.overflow && more == other.more && grip == other.grip &&
            parameters == other.parameters && dividers == other.dividers;
 }
 namespace {
@@ -24,7 +24,7 @@ RectPx Fit(RectPx work, PointPx position, PointPx size) noexcept {
 }
 
 ToolbarLayout ArrangeToolbar(RectPx work, RectPx selection, unsigned dpi,
-                            std::span<const ToolbarItemSpec> actions, int parameterWidthDip) {
+                            std::span<const ToolbarItemSpec> actions, int parameterWidthDip, int gripWidthDip) {
     ToolbarLayout layout;
     if (work.Empty() || selection.Empty() || actions.empty()) return layout;
     using namespace capture_ui;
@@ -33,6 +33,8 @@ ToolbarLayout ArrangeToolbar(RectPx work, RectPx selection, unsigned dpi,
     const int groupSpacing = ToPixels(8, dpi);
     const int height = std::min(ToPixels(ButtonSize, dpi), work.Height() - 2 * padding);
     const int moreWidth = std::min(ToPixels(ButtonSize, dpi), work.Width() - 2 * padding);
+    const int grip = ToPixels(gripWidthDip, dpi);
+    const bool showGrip = grip > 0 && work.Width() >= grip + moreWidth + 2 * padding;
     std::vector<int> priorities;
     std::vector<int> widths;
     priorities.reserve(actions.size());
@@ -45,6 +47,10 @@ ToolbarLayout ArrangeToolbar(RectPx work, RectPx selection, unsigned dpi,
     // Use the same packing logic for measurement and final placement.
     const auto pack = [&](bool place) {
         int x = padding;
+        if (showGrip) {
+            if (place) layout.grip = {padding, padding, padding + grip, padding + height};
+            x += grip;
+        }
         int group = -1;
         bool overflow = false;
         for (size_t i = 0; i < actions.size(); ++i) {

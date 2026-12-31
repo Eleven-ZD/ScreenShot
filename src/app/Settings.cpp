@@ -120,6 +120,7 @@ Settings LoadSettings(const std::filesystem::path& path) {
             settings.showMagnifier = ReadFlag(json, L"showMagnifier", settings.showMagnifier);
             settings.keepEditingAfterOutput = ReadFlag(json, L"keepEditingAfterOutput", settings.keepEditingAfterOutput);
             settings.showHints = ReadFlag(json, L"showHints", settings.showHints);
+            settings.selectionBorder = ReadChoice(json, L"selectionBorder", settings.selectionBorder, SelectionBorder::Thick);
         }
     } catch (const winrt::hresult_error&) {
         // A broken settings file leaves the defaults available in the tray.
@@ -153,6 +154,7 @@ HRESULT SaveSettings(const std::filesystem::path& path, const Settings& settings
         json.Insert(L"showMagnifier", JsonValue::CreateBooleanValue(settings.showMagnifier));
         json.Insert(L"keepEditingAfterOutput", JsonValue::CreateBooleanValue(settings.keepEditingAfterOutput));
         json.Insert(L"showHints", JsonValue::CreateBooleanValue(settings.showHints));
+        json.Insert(L"selectionBorder", JsonValue::CreateNumberValue(static_cast<int>(settings.selectionBorder)));
 
         auto result = AtomicFile::Create(path);
         if (const auto* failure = std::get_if<Failure>(&result)) {

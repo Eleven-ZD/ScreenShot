@@ -268,6 +268,22 @@ void ImageRenderer::DrawAnnotations(const DocumentView& view, PointPx origin, bo
     context_->SetTransform(saved);
 }
 
+/// Reuse stroke resources while drawing the annotations in a frame.
+ID2D1StrokeStyle* ImageRenderer::AnnotationStroke(StrokePattern pattern, bool rounded) {
+    if (pattern == StrokePattern::Solid && !rounded) return nullptr;
+    auto& style = strokeStyles_[static_cast<size_t>(pattern)];
+    if (!style) {
+        const auto dash = pattern == StrokePattern::Dash ? D2D1_DASH_STYLE_DASH
+                        : pattern == StrokePattern::Dot ? D2D1_DASH_STYLE_DOT : D2D1_DASH_STYLE_SOLID;
+        const auto properties = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.f, dash);
+        winrt::com_ptr<ID2D1Factory> factory;
+        context_->GetFactory(factory.put());
+        winrt::check_hresult(factory->CreateStrokeStyle(properties, nullptr, 0, style.put()));
+    }
+    return style.get();
+}
+
 void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& shape) {
     if (shape.points.empty()) {
         return;
@@ -293,21 +309,25 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
     winrt::check_hresult(context_->CreateSolidColorBrush(color, brush.put()));
     switch (shape.tool) {
     case AnnotationTool::Rectangle:
-        context_->DrawRectangle(drawRect, brush.get(), shape.width);
+        context_->DrawRectangle(drawRect, brush.get(), shape.width, AnnotationStroke(shape.stroke));
         break;
     case AnnotationTool::Ellipse:
         context_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F((drawRect.left + drawRect.right) / 2,
-            (drawRect.top + drawRect.bottom) / 2), rect.Width() / 2.0f, rect.Height() / 2.0f), brush.get(), shape.width);
+            (drawRect.top + drawRect.bottom) / 2), rect.Width() / 2.0f, rect.Height() / 2.0f), brush.get(), shape.width, AnnotationStroke(shape.stroke));
         break;
     case AnnotationTool::Arrow: {
-        context_->DrawLine(first, last, brush.get(), shape.width);
+        context_->DrawLine(first, last, brush.get(), shape.width, AnnotationStroke(shape.stroke));
         const auto angle = std::atan2(last.y - first.y, last.x - first.x);
         const auto length = std::min(std::hypot(last.x - first.x, last.y - first.y), 5.0f * shape.width);
-        for (const float offset : {-0.55f, 0.55f}) {
-            const auto tip = D2D1::Point2F(last.x - length * std::cos(angle + offset),
-                                          last.y - length * std::sin(angle + offset));
-            context_->DrawLine(last, tip, brush.get(), shape.width);
-        }
+        const auto head = [&](D2D1_POINT_2F at, float direction) {
+            for (const float offset : {-0.55f, 0.55f}) {
+                const auto wing = D2D1::Point2F(at.x - length * std::cos(direction + offset),
+                                               at.y - length * std::sin(direction + offset));
+                context_->DrawLine(at, wing, brush.get(), shape.width);
+            }
+        };
+        if (shape.arrowEnds != ArrowEnds::Start) head(last, angle);
+        if (shape.arrowEnds != ArrowEnds::End) head(first, angle + 3.14159265f);
         break;
     }
     case AnnotationTool::Pen:
@@ -329,11 +349,7 @@ void ImageRenderer::DrawAnnotation(const ImageSource& source, const Annotation& 
         }
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         winrt::check_hresult(sink->Close());
-        const auto styleProperties = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
-        winrt::com_ptr<ID2D1StrokeStyle> style;
-        winrt::check_hresult(factory->CreateStrokeStyle(styleProperties, nullptr, 0, style.put()));
-        context_->DrawGeometry(path.get(), brush.get(), width, style.get());
+        context_->DrawGeometry(path.get(), brush.get(), width, AnnotationStroke(shape.stroke, true));
         break;
     }
     case AnnotationTool::Number: {

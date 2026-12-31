@@ -2,6 +2,8 @@
 
 #include "graphics/ImageRenderer.h"
 #include "editor/SelectionInteraction.h"
+#include "recognition/RecognitionService.h"
+#include "ui/CaptureUiStyle.h"
 
 #include <array>
 
@@ -35,6 +37,10 @@ struct OverlayViewState {
     PointPx cursor;
     std::optional<DocumentView> document;
     std::optional<RectPx> selectedAnnotation;
+    std::shared_ptr<const std::vector<RecognizedWord>> recognizedWords;
+    std::optional<std::pair<size_t, size_t>> textSelection;
+    std::optional<size_t> hoveredWord;
+    float borderWidth{capture_ui::OutlineWidth};
     bool magnifier{};
     ColorValueFormat colorFormat{ColorValueFormat::Hex};
     SelectionMode mode{SelectionMode::Rectangle};
@@ -62,6 +68,7 @@ public:
     void Present(OverlayViewState state);
     /// Restore keyboard input to the editor overlay.
     void Focus() const;
+    HWND MenuOwner() const noexcept { return focus_; }
     /// Update the cursor only when the pointer or capture belongs to the overlay.
     void SetPointer(LPCWSTR cursor);
     std::span<const HWND> Windows() const noexcept { return windows_; }

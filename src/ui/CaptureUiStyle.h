@@ -23,7 +23,8 @@ inline constexpr int PanelGap = 8;
 inline constexpr int HandleDiameter = 8;
 inline constexpr int ResizeReach = 7;
 inline constexpr int SampleSide = 11;
-inline constexpr float OutlineWidth = 1.5f;
+inline constexpr float OutlineWidth = 3.f;
+inline constexpr wchar_t CaptureFont[] = L"Microsoft YaHei UI";
 
 constexpr int ToPixels(int dip, unsigned dpi) noexcept {
     return (dip * static_cast<int>(dpi) + 48) / 96;

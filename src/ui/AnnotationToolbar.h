@@ -19,9 +19,10 @@ enum class EditorAction {
 
 class AnnotationToolbar {
 public:
-    using ParameterChanged = std::function<void(EditorAction, AnnotationParameters)>;
+    using ParameterChanged = std::function<void(EditorAction, AnnotationParameters, bool preview)>;
+    using MenuOwner = std::function<HWND()>;
     AnnotationToolbar(HINSTANCE instance, HWND owner, std::function<void(EditorAction)> action,
-                      ParameterChanged parameterChanged);
+                      ParameterChanged parameterChanged, MenuOwner menuOwner, std::function<void()> moved);
     ~AnnotationToolbar();
 
     /// Place the toolbar in the selection's monitor work area.
@@ -44,6 +45,7 @@ public:
     void ShowText(PointPx anchor, std::function<void(std::wstring)> submit, std::wstring initial = {});
     void Close() noexcept;
     bool TextOpen() const noexcept { return textWindow_ != nullptr; }
+    bool MenuOpen() const noexcept { return *menuOpen_; }
 
 private:
     struct PaintState;
@@ -58,7 +60,10 @@ private:
     void LayoutAuxiliary(RectPx selection, bool updateQuick = false);
     bool PlaceAuxiliary(HWND& panel, const wchar_t* title, RectPx bounds);
     void DrawParameter(const DRAWITEMSTRUCT& item);
-    void OpenSizeMenu();
+    void OpenParameterMenu(UINT control);
+    void UpdateMosaic(PointPx point, bool preview);
+    void MoveToolbar(RectPx target);
+    RectPx ApplyToolbarOffset(RectPx automatic, RectPx work) const noexcept;
     void OpenMenu(std::optional<PointPx> anchor = std::nullopt);
     bool ActionEnabled(EditorAction action) const noexcept;
     void DrawBackground(HWND window);
@@ -75,6 +80,10 @@ private:
     HWND edit_{};
     std::function<void(EditorAction)> action_;
     ParameterChanged parameterChanged_;
+    MenuOwner menuOwner_;
+    std::function<void()> moved_;
+    std::shared_ptr<bool> menuOpen_{std::make_shared<bool>(false)};
+    std::optional<PointPx> menuAnchor_;
     AnnotationParameters parameters_;
     std::function<void(std::wstring)> submit_;
     std::unique_ptr<PaintState> paint_;
@@ -82,6 +91,13 @@ private:
     HMONITOR monitor_{};
     RectPx workArea_;
     RectPx selectionScreen_;
+    RectPx dragStartWindow_;
+    PointPx dragStartPointer_;
+    PointPx toolbarOffset_;
+    RectPx mosaicSlider_;
+    unsigned mosaicStart_{};
+    bool draggingToolbar_{};
+    bool draggingMosaic_{};
     EditorAction active_{EditorAction::Select};
     EditorAction parameterTool_{EditorAction::Select};
     bool parametersDirty_{};

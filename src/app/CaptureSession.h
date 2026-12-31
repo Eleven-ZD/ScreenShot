@@ -110,7 +110,11 @@ private:
     /// Restore editor input while keeping the toolbar above each monitor overlay.
     void FocusEditor();
     std::shared_ptr<const Annotation> SelectedAnnotation() const;
-    void ApplyParameters(EditorAction target, AnnotationParameters parameters);
+    void ApplyParameters(EditorAction target, AnnotationParameters parameters, bool preview = false);
+    void ClearInlineRecognition() noexcept;
+    bool InteractInlineRecognition(const OverlayEvent& event, PointPx point);
+    std::optional<size_t> FindRecognizedWord(PointPx point, bool nearest) const;
+    void CopyRecognizedSelection();
     void DuplicateAnnotation();
     void EditAnnotationText();
     bool EditTextAt(PointPx point);
@@ -146,6 +150,11 @@ private:
     std::unique_ptr<RecognitionWindow> recognitionWindow_;
     uint64_t recognitionId_{};
     bool recognitionPending_{};
+    std::shared_ptr<const RecognitionResult> inlineRecognition_;
+    std::optional<size_t> textAnchor_;
+    std::optional<size_t> textEnd_;
+    std::optional<size_t> hoveredWord_;
+    bool draggingText_{};
     bool selectingGesture_{};
     uint64_t savedRevision_{};
     std::wstring editorStatus_;
@@ -182,6 +191,7 @@ private:
     std::array<AnnotationParameters, static_cast<size_t>(AnnotationTool::Mosaic) + 1> toolParameters_;
     std::optional<Annotation> draft_;
     std::optional<Annotation> beforeDrag_;
+    std::optional<Annotation> parameterPreview_;
     std::optional<AnnotationId> selected_;
     bool busy_{};
     unsigned clipboardAttempts_{};

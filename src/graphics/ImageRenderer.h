@@ -2,6 +2,8 @@
 
 #include "editor/AnnotationDocument.h"
 
+#include <array>
+
 namespace screenshot {
 
 /// Manage a DirectComposition presentation surface on the graphics thread.
@@ -47,12 +49,14 @@ private:
     Result<CpuImage> Render(const ImageSource& source, RectPx crop, const DocumentView* document,
                             RenderContent content = RenderContent::Composited);
     void DrawAnnotation(const ImageSource& source, const Annotation& shape);
+    ID2D1StrokeStyle* AnnotationStroke(StrokePattern pattern, bool rounded = false);
     void DrawMosaic(const ImageSource& source, RectPx rect, unsigned block);
     void DrawText(const std::wstring& text, RectPx box, float size, D2D1_COLOR_F color,
                   bool centered = false);
 
     GraphicsDevice& graphics_;
     ID2D1DeviceContext* context_;
+    std::array<winrt::com_ptr<ID2D1StrokeStyle>, 3> strokeStyles_;
 };
 
 }

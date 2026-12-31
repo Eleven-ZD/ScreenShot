@@ -17,6 +17,7 @@ enum class QuickSaveFormat { Png, Jpeg };
 enum class RecordingAudio { Silent, System, Microphone, Both };
 enum class CaptureDelay { Immediate, Seconds3, Seconds5, Seconds10 };
 enum class AfterCaptureMode { Editor, ChooseAction };
+enum class SelectionBorder { Thin, Standard, Thick };
 
 unsigned CaptureDelaySeconds(CaptureDelay delay) noexcept;
 
@@ -32,6 +33,7 @@ struct Settings {
     bool showMagnifier{true};
     bool keepEditingAfterOutput{true};
     bool showHints{true};
+    SelectionBorder selectionBorder{SelectionBorder::Standard};
     bool operator==(const Settings&) const = default;
 };
 

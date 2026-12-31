@@ -27,6 +27,7 @@ struct ToolbarLayout {
     std::vector<ToolbarItemPlacement> direct;
     std::vector<EditorAction> overflow;
     RectPx more;
+    RectPx grip;
     RectPx parameters;
     std::vector<int> dividers;
 
@@ -45,7 +46,7 @@ enum ResizeEdge : unsigned { ResizeLeft = 1, ResizeTop = 2, ResizeRight = 4, Res
 RectPx PlaceToolbar(RectPx workArea, RectPx selectionScreen, PointPx size, unsigned dpi) noexcept;
 /// Position the toolbar in screen pixels and its buttons in client pixels.
 ToolbarLayout ArrangeToolbar(RectPx workArea, RectPx selectionScreen, unsigned dpi,
-                            std::span<const ToolbarItemSpec> actions, int parameterWidthDip = 0);
+                            std::span<const ToolbarItemSpec> actions, int parameterWidthDip = 0, int gripWidthDip = 0);
 /// Place quick actions above the crop and tool settings alongside the main toolbar.
 RectPx PlaceQuickActions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, unsigned dpi) noexcept;
 RectPx PlaceToolOptions(RectPx work, RectPx crop, PointPx size, RectPx toolbar, RectPx quick, unsigned dpi) noexcept;

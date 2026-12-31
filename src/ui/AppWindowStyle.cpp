@@ -187,7 +187,7 @@ void AppWindowStyle::RefreshColors() {
 /// Scale child fonts before releasing the previously selected font.
 void AppWindowStyle::RefreshFont() {
     const auto font = CreateFontW(-Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, CaptureFont);
     if (!font) return;
     const auto old = font_;
     font_ = font;

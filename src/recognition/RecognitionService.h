@@ -22,6 +22,8 @@ struct RecognizedWord {
     std::wstring text;
     RectPx bounds;
     float confidence{};
+    unsigned line{};
+    int spacesBefore{};
 };
 
 struct RecognitionResult {

@@ -32,21 +32,23 @@ using namespace capture_ui;
 
 struct OverlayPaint {
     uint64_t generation{};
+    UINT fontDpi{};
     winrt::com_ptr<ID2D1SolidColorBrush> brush;
     winrt::com_ptr<IDWriteTextFormat> font;
 
     /// Cache graphics-thread resources until the shared device is recreated.
     void Prepare(GraphicsDevice& graphics, UINT dpi) {
-        if (generation == graphics.generation && brush && font) return;
+        if (generation == graphics.generation && fontDpi == dpi && brush && font) return;
         brush = nullptr;
         font = nullptr;
         winrt::check_hresult(graphics.d2d->CreateSolidColorBrush(D2D1::ColorF(Text), brush.put()));
-        winrt::check_hresult(graphics.text->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(ToPixels(12, dpi)),
+        winrt::check_hresult(graphics.text->CreateTextFormat(CaptureFont, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(ToPixels(13, dpi)),
             L"zh-CN", font.put()));
         font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         generation = graphics.generation;
+        fontDpi = dpi;
     }
 
     ID2D1SolidColorBrush* Ink(unsigned color, float alpha = 1) {
@@ -132,7 +134,7 @@ void DrawHandles(ID2D1DeviceContext& drawing, OverlayPaint& paint, RectPx box, R
 }
 
 /// Fit an integer pixel scale while leaving space for the color readout.
-constexpr int MagnifierPadding = 8;
+constexpr int MagnifierPadding = 3;
 constexpr int MagnifierLine = 17;
 
 /// Compute the display and sampling dimensions from the same metadata allowance.
@@ -141,7 +143,7 @@ int MagnifierHeight(int zoom, UINT dpi, bool hints) noexcept {
 }
 
 int MagnifierZoom(RectPx work, UINT dpi, bool hints) noexcept {
-    return std::min({ToPixels(12, dpi), (work.Width() - 2 * ToPixels(MagnifierPadding, dpi)) / SampleSide,
+    return std::min({ToPixels(13, dpi), (work.Width() - 2 * ToPixels(MagnifierPadding, dpi)) / SampleSide,
                     (work.Height() - MagnifierHeight(0, dpi, hints)) / SampleSide});
 }
 
@@ -347,7 +349,7 @@ void SelectionOverlay::Present(OverlayViewState view) {
                 const int sizeWidth = ToPixels(20 + 7 * static_cast<int>(wcslen(dimensions)), dpi);
                 const auto panels = ArrangeOverlayPanels(screen.work, showInfo ? world : RectPx{}, view->cursorScreen,
                     {positionWidth + sizeWidth, ToPixels(26, dpi)},
-                    magnify ? PointPx{std::min(screen.work.Width(), std::max(ToPixels(170, dpi),
+                    magnify ? PointPx{std::min(screen.work.Width(), std::max(ToPixels(146, dpi),
                                       zoom * SampleSide + 2 * ToPixels(MagnifierPadding, dpi))),
                                       MagnifierHeight(zoom, dpi, colorHint)} : PointPx{},
                     view->toolbarScreen, dpi, view->auxiliaryToolbarScreens);
@@ -399,8 +401,29 @@ void SelectionOverlay::Present(OverlayViewState view) {
                             renderer.DrawAnnotations(*view->document, {local.left, local.top});
                         }
                     }
+                    if (view->recognizedWords && !selection.Empty()) {
+                        const auto paintWord = [&](size_t index, bool selected, bool hovered) {
+                            const auto& word = (*view->recognizedWords)[index];
+                            const auto clipped = Intersect(word.bounds, view->selection);
+                            if (clipped.Empty()) return;
+                            const auto visibleWord = Offset(ScaleBounds(clipped, view->viewScale), -local.left, -local.top);
+                            if (Intersect(visibleWord, {0, 0, local.Width(), local.Height()}).Empty()) return;
+                            const auto highlight = ToFloat(visibleWord);
+                            if (selected || hovered) {
+                                drawing->FillRectangle(highlight, paint.Ink(Accent, selected ? 0.48f : 0.20f));
+                            }
+                            drawing->DrawRectangle(highlight, paint.Ink(Accent, selected || hovered ? 1.f : 0.48f), 1.f);
+                        };
+                        if (outline) drawing->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), outline.get()), nullptr);
+                        for (size_t i = 0; i < view->recognizedWords->size(); ++i) {
+                            const bool selected = view->textSelection && i >= view->textSelection->first &&
+                                                  i <= view->textSelection->second;
+                            paintWord(i, selected, view->hoveredWord == i);
+                        }
+                        if (outline) drawing->PopLayer();
+                    }
                     if (!selection.Empty()) {
-                        const float stroke = OutlineWidth * dpi / 96.f;
+                        const float stroke = view->borderWidth * dpi / 96.f;
                         if (outline) drawing->DrawGeometry(outline.get(), paint.Ink(Accent), stroke);
                         else if (!mask) drawing->DrawRectangle(box, paint.Ink(Accent), stroke);
                         if (view->selectedAnnotation) {
@@ -430,7 +453,7 @@ void SelectionOverlay::Present(OverlayViewState view) {
                         : view->document || !view->showHints ? nullptr
                         : view->mode == SelectionMode::Freeform ? L"自由选区 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
                         : view->mode == SelectionMode::MultiWindow ? L"再次点击可移除 · Ctrl+Z 撤回 · Ctrl+C 复制 · Enter 确认"
-                        : L"矩形选区 · 方向键微移 · Ctrl+C 复制 · Tab 切换 · Z 放大镜 · Esc 取消";
+                        : L"矩形选区 · WASD 微移光标 · Ctrl+C 复制 · Tab 切换 · Z 放大镜 · Esc 取消";
                     if (label && cursorHere) {
                         const int gap = ToPixels(12, dpi);
                         const int width = std::min(screen.work.Width() - 2 * gap,

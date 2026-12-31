@@ -10,12 +10,16 @@ namespace screenshot {
 using AnnotationId = uint64_t;
 
 enum class AnnotationTool { Rectangle, Ellipse, Arrow, Pen, Highlighter, Text, Number, Mosaic };
+enum class StrokePattern { Solid, Dash, Dot };
+enum class ArrowEnds { End, Start, Both };
 
 /// Parameters captured when a new annotation is created.
 struct AnnotationParameters {
     Bgra8 color{45, 128, 248, 255};
     float width{3.0f};
     unsigned mosaicBlock{12};
+    StrokePattern stroke{StrokePattern::Solid};
+    ArrowEnds arrowEnds{ArrowEnds::End};
     bool operator==(const AnnotationParameters&) const = default;
 };
 
@@ -27,6 +31,8 @@ struct Annotation {
     std::vector<PointPx> points;
     std::wstring text;
     unsigned mosaicBlock{12};
+    StrokePattern stroke{StrokePattern::Solid};
+    ArrowEnds arrowEnds{ArrowEnds::End};
 };
 
 /// Return the approximate image-space bounds used by selection hit tests.

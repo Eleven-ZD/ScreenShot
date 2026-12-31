@@ -4,6 +4,8 @@
 #include "ui/ToolbarIcons.h"
 
 #include <commctrl.h>
+#include <commdlg.h>
+#include <windowsx.h>
 #include <dwrite.h>
 #include <imm.h>
 #include <shellscalingapi.h>
@@ -14,6 +16,7 @@
 #include <cmath>
 #include <cwchar>
 #include <string_view>
+#include <utility>
 
 namespace screenshot {
 namespace {
@@ -26,8 +29,20 @@ constexpr UINT MoreButton = 199;
 constexpr UINT FirstColor = 400;
 constexpr UINT SizeButton = 410;
 constexpr UINT FirstSize = 420;
-constexpr int ColorCellDip = 26;
-constexpr int SizeCellDip = 108;
+constexpr UINT StrokeButton = 411;
+constexpr UINT ArrowButton = 412;
+constexpr UINT CustomColorButton = 413;
+constexpr UINT FirstPattern = 430;
+constexpr UINT FirstArrow = 440;
+constexpr UINT DeferredToolbarMenu = WM_APP + 12;
+constexpr int ColorCellDip = 25;
+constexpr int SizeCellDip = 89;
+constexpr int PreviewCellDip = 65;
+constexpr int MosaicSliderDip = 120;
+constexpr unsigned MosaicMinimum = 4;
+constexpr unsigned MosaicMaximum = 48;
+constexpr std::array PatternNames{L"实线", L"虚线", L"点线"};
+constexpr std::array ArrowNames{L"单向箭头", L"反向箭头", L"双向箭头"};
 
 struct ColorChoice {
     Bgra8 color;
@@ -36,7 +51,8 @@ struct ColorChoice {
 
 constexpr ColorChoice Colors[]{
     {{45, 128, 248, 255}, L"橙色"}, {{255, 169, 99, 255}, L"蓝色"}, {{88, 86, 246, 255}, L"红色"},
-    {{97, 205, 72, 255}, L"绿色"}, {{255, 255, 255, 255}, L"白色"}, {{25, 25, 26, 255}, L"黑色"}
+    {{97, 205, 72, 255}, L"绿色"}, {{72, 196, 251, 255}, L"金色"},
+    {{255, 255, 255, 255}, L"白色"}, {{25, 25, 26, 255}, L"黑色"}
 };
 
 struct SizeChoices {
@@ -60,6 +76,21 @@ bool HasParameters(EditorAction action) noexcept {
     return action >= EditorAction::Rectangle && action <= EditorAction::Mosaic;
 }
 
+/// Determine which tools can choose a line pattern.
+bool HasStroke(EditorAction action) noexcept {
+    return action == EditorAction::Rectangle || action == EditorAction::Ellipse ||
+           action == EditorAction::Pen || action == EditorAction::Arrow;
+}
+
+/// Match menu command IDs to the current checked choice.
+std::vector<ContextMenuItem> StyleMenu(UINT first, std::span<const wchar_t* const> names, size_t selected) {
+    std::vector<ContextMenuItem> items;
+    for (size_t i = 0; i < names.size(); ++i) {
+        items.emplace_back(first + static_cast<UINT>(i), names[i], L"", true, i == selected);
+    }
+    return items;
+}
+
 int DisplaySize(EditorAction action, AnnotationParameters options) {
     if (action == EditorAction::Mosaic) return static_cast<int>(options.mosaicBlock);
     return static_cast<int>(std::lround(options.width * SizesFor(action).scale));
@@ -70,6 +101,14 @@ std::optional<AnnotationParameters> ChooseParameter(EditorAction action, Annotat
     if (!HasParameters(action)) return std::nullopt;
     if (action != EditorAction::Mosaic && command >= FirstColor && command < FirstColor + std::size(Colors)) {
         options.color = Colors[command - FirstColor].color;
+        return options;
+    }
+    if (HasStroke(action) && command >= FirstPattern && command < FirstPattern + PatternNames.size()) {
+        options.stroke = static_cast<StrokePattern>(command - FirstPattern);
+        return options;
+    }
+    if (action == EditorAction::Arrow && command >= FirstArrow && command < FirstArrow + ArrowNames.size()) {
+        options.arrowEnds = static_cast<ArrowEnds>(command - FirstArrow);
         return options;
     }
     if (command < FirstSize || command >= FirstSize + 4) return std::nullopt;
@@ -100,7 +139,7 @@ struct Button {
 constexpr Button Buttons[] = {
     {{EditorAction::Select, ButtonSize, 0, 90}, L"选区", L"V"},
     {{EditorAction::Rectangle, ButtonSize, 0, 75}, L"矩形", L"R"},
-    {{EditorAction::Arrow, ButtonSize, 0, 74}, L"箭头", L"A"},
+    {{EditorAction::Arrow, ButtonSize, 0, 74}, L"箭头", L"Shift+A"},
     {{EditorAction::Pen, ButtonSize, 0, 73}, L"画笔", L"P"},
     {{EditorAction::Mosaic, ButtonSize, 0, 72}, L"马赛克", L"M"},
     {{EditorAction::Text, ButtonSize, 0, 71}, L"文字", L"T"},
@@ -211,7 +250,7 @@ struct AnnotationToolbar::PaintState {
             winrt::com_ptr<IDWriteFactory> text;
             if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                             reinterpret_cast<IUnknown**>(text.put_void())))) {
-                text->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                text->CreateTextFormat(CaptureFont, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
                                        DWRITE_FONT_STRETCH_NORMAL, 12.f, L"zh-CN", label.put());
                 if (label) {
                     label->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -230,9 +269,9 @@ struct AnnotationToolbar::PaintState {
 };
 
 AnnotationToolbar::AnnotationToolbar(HINSTANCE instance, HWND owner, std::function<void(EditorAction)> action,
-                                     ParameterChanged parameterChanged)
+                                     ParameterChanged parameterChanged, MenuOwner menuOwner, std::function<void()> moved)
     : instance_(instance), owner_(owner), action_(std::move(action)), parameterChanged_(std::move(parameterChanged)),
-      paint_(std::make_unique<PaintState>()) {}
+      menuOwner_(std::move(menuOwner)), moved_(std::move(moved)), paint_(std::make_unique<PaintState>()) {}
 
 AnnotationToolbar::~AnnotationToolbar() { Close(); }
 
@@ -247,7 +286,8 @@ void AnnotationToolbar::Show(RectPx selection, bool editingPin, bool keepEditing
     }
     std::array<ToolbarItemSpec, std::size(Buttons)> specs{};
     std::ranges::transform(Buttons, specs.begin(), &Button::spec);
-    auto layout = ArrangeToolbar(work, selection, dpi, specs);
+    auto layout = ArrangeToolbar(work, selection, dpi, specs, 0, 16);
+    layout.window = ApplyToolbarOffset(layout.window, work);
     if (layout.window.Empty()) {
         selectionScreen_ = {};
         for (const auto panel : {quickWindow_, optionsWindow_, window_}) {
@@ -270,6 +310,7 @@ void AnnotationToolbar::Show(RectPx selection, bool editingPin, bool keepEditing
 
     if (!window_) {
         WNDCLASSW windowClass{};
+        windowClass.style = CS_DBLCLKS;
         windowClass.lpfnWndProc = WindowProc;
         windowClass.hInstance = instance_;
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -335,7 +376,7 @@ void AnnotationToolbar::FollowSelection(RectPx selection) {
 
     // Keep the client layout, window region and stacking order during a same-monitor move.
     const PointPx size{layout_.window.Width(), layout_.window.Height()};
-    const auto position = PlaceToolbar(workArea_, selection, size, dpi_);
+    const auto position = ApplyToolbarOffset(PlaceToolbar(workArea_, selection, size, dpi_), workArea_);
     const auto current = ScreenBounds();
     if (!current || position.Empty()) return;
     if (*current != position && !SetWindowPos(window_, nullptr, position.left, position.top, 0, 0,
@@ -345,6 +386,25 @@ void AnnotationToolbar::FollowSelection(RectPx selection) {
     LayoutAuxiliary(selection);
 }
 
+/// Preserve a user's toolbar offset while keeping the surface inside the work area.
+RectPx AnnotationToolbar::ApplyToolbarOffset(RectPx automatic, RectPx work) const noexcept {
+    if (automatic.Empty() || work.Empty()) return automatic;
+    const int left = std::clamp(automatic.left + toolbarOffset_.x, work.left, work.right - automatic.Width());
+    const int top = std::clamp(automatic.top + toolbarOffset_.y, work.top, work.bottom - automatic.Height());
+    return Offset(automatic, left - automatic.left, top - automatic.top);
+}
+
+/// Move the toolbar as a group and notify the overlay of its new avoidance bounds.
+void AnnotationToolbar::MoveToolbar(RectPx target) {
+    const auto current = ScreenBounds();
+    if (!current || target.Empty() || target == *current) return;
+    if (!SetWindowPos(window_, nullptr, target.left, target.top, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return;
+    layout_.window = target;
+    LayoutAuxiliary(selectionScreen_);
+    if (moved_) moved_();
+}
+
 void AnnotationToolbar::SetParameters(EditorAction tool, AnnotationParameters parameters) noexcept {
     if (parameterTool_ == tool && parameters_ == parameters) return;
     parameterTool_ = tool;
@@ -352,6 +412,7 @@ void AnnotationToolbar::SetParameters(EditorAction tool, AnnotationParameters pa
     parameters_ = parameters;
     parametersDirty_ = true;
     if (!optionsWindow_ || previousColor == parameters_.color) return;
+    if (const auto custom = GetDlgItem(optionsWindow_, CustomColorButton)) InvalidateRect(custom, nullptr, FALSE);
     for (size_t i = 0; i < std::size(Colors); ++i) {
         if (Colors[i].color != previousColor && Colors[i].color != parameters_.color) continue;
         if (const auto button = GetDlgItem(optionsWindow_, FirstColor + static_cast<UINT>(i))) {
@@ -429,8 +490,11 @@ void AnnotationToolbar::LayoutAuxiliary(RectPx selection, bool updateQuick) {
     const int padding = ToPixels(4, dpi_);
     const int button = ToPixels(ButtonSize, dpi_);
     const int cell = ToPixels(ColorCellDip, dpi_);
-    const int sizeWidth = ToPixels(SizeCellDip + 8, dpi_);
-    const int samples = cell * static_cast<int>(std::size(Colors));
+    const int sizeWidth = ToPixels(SizeCellDip, dpi_);
+    const int styleWidth = ToPixels(PreviewCellDip, dpi_);
+    const int previewCount = static_cast<int>(HasStroke(parameterTool_)) + (parameterTool_ == EditorAction::Arrow);
+    const int parametersWidth = parameterTool_ == EditorAction::Mosaic ? sizeWidth + ToPixels(MosaicSliderDip, dpi_)
+        : sizeWidth + cell * (static_cast<int>(std::size(Colors)) + 1) + previewCount * styleWidth;
     const int height = button + 2 * padding;
     const auto quick = PlaceQuickActions(workArea_, selection,
         {2 * padding + button * static_cast<int>(QuickActions.size()), height}, layout_.window, dpi_);
@@ -452,7 +516,7 @@ void AnnotationToolbar::LayoutAuxiliary(RectPx selection, bool updateQuick) {
     }
 
     const auto options = HasParameters(parameterTool_) ? PlaceToolOptions(workArea_, selection,
-        {2 * padding + samples + sizeWidth, height}, layout_.window, quick, dpi_) : RectPx{};
+        {2 * padding + parametersWidth, height}, layout_.window, quick, dpi_) : RectPx{};
     const bool optionsChanged = PlaceAuxiliary(optionsWindow_, L"标注参数", options);
     if (optionsWindow_ && !options.Empty() && (optionsChanged || parametersDirty_)) {
         LayoutParameters({padding, padding, options.Width() - padding, options.Height() - padding});
@@ -503,7 +567,8 @@ HWND AnnotationToolbar::PlaceButton(HWND parent, UINT id, const wchar_t* title, 
 
 /// Render the action in its current interaction state.
 void AnnotationToolbar::DrawButton(const DRAWITEMSTRUCT& item) {
-    if (item.CtlID == SizeButton || (item.CtlID >= FirstColor && item.CtlID < FirstColor + std::size(Colors))) {
+    if (item.CtlID == SizeButton || item.CtlID == StrokeButton || item.CtlID == ArrowButton ||
+        item.CtlID == CustomColorButton || (item.CtlID >= FirstColor && item.CtlID < FirstColor + std::size(Colors))) {
         DrawParameter(item);
         return;
     }
@@ -583,7 +648,18 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
                 colors.children.emplace_back(FirstColor + static_cast<UINT>(i), Colors[i].label,
                                              L"", true, parameters_.color == Colors[i].color);
             }
+            colors.children.emplace_back(CustomColorButton, L"自定义颜色…");
             settings.children.push_back(std::move(colors));
+        }
+        if (HasStroke(parameterTool_)) {
+            ContextMenuItem style{0, L"线型"};
+            style.children = StyleMenu(FirstPattern, PatternNames, static_cast<size_t>(parameters_.stroke));
+            settings.children.push_back(std::move(style));
+        }
+        if (parameterTool_ == EditorAction::Arrow) {
+            ContextMenuItem arrows{0, L"箭头方向"};
+            arrows.children = StyleMenu(FirstArrow, ArrowNames, static_cast<size_t>(parameters_.arrowEnds));
+            settings.children.push_back(std::move(arrows));
         }
         ContextMenuItem sizes{0, SizesFor(parameterTool_).label};
         sizes.children = SizeMenu(parameterTool_, parameters_);
@@ -592,42 +668,68 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
         items.push_back(std::move(settings));
     }
     const auto button = Offset(layout_.more, bounds->left, bounds->top);
-    const auto foreground = GetForegroundWindow();
-    const HWND menuOwner = foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId()
-        ? foreground : window_;
-    // The native menu can process messages that close the owning screenshot session.
+    const HWND menuOwner = menuOwner_();
+    if (!menuOwner || MenuOpen()) return;
+    // Keep the callbacks valid if a nested message closes the screenshot.
+    const auto tracking = menuOpen_;
+    const HWND toolbarWindow = window_;
     const auto action = action_;
     const auto changed = parameterChanged_;
     const auto active = parameterTool_;
     const auto parameters = parameters_;
+    *tracking = true;
     const auto id = anchor ? ShowContextMenu(menuOwner, *anchor, items)
         : ShowContextMenu(menuOwner, {button.right, button.bottom}, items,
                           {TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL, button});
-    if (const auto value = ChooseParameter(active, parameters, id)) changed(active, *value);
+    *tracking = false;
+    if (id == CustomColorButton) {
+        if (IsWindow(toolbarWindow)) PostMessageW(toolbarWindow, DeferredToolbarMenu, CustomColorButton, 0);
+    } else if (const auto value = ChooseParameter(active, parameters, id)) changed(active, *value, false);
     else if (id >= FirstButton && id < FirstButton + std::size(Buttons)) action(Buttons[id - FirstButton].spec.action);
 }
 
-/// Position swatches and the active tool's size control.
+/// Arrange only the controls supported by the active tool.
 void AnnotationToolbar::LayoutParameters(RectPx band) {
-    const bool drawColors = parameterTool_ != EditorAction::Mosaic;
+    const bool mosaic = parameterTool_ == EditorAction::Mosaic;
     const int cell = ToPixels(ColorCellDip, dpi_);
-    for (size_t i = 0; i < std::size(Colors); ++i) {
-        const auto id = FirstColor + static_cast<UINT>(i);
-        if (drawColors) {
-            const int x = band.left + static_cast<int>(i) * cell;
-            PlaceButton(optionsWindow_, id, Colors[i].label, Colors[i].label, {x, band.top, x + cell, band.bottom});
-        } else if (const auto item = GetDlgItem(optionsWindow_, id); item && IsWindowVisible(item)) {
+    int x = band.left;
+    const auto place = [&](UINT id, const wchar_t* name, const wchar_t* hint, int width) {
+        PlaceButton(optionsWindow_, id, name, hint, {x, band.top, x + width, band.bottom});
+        x += width;
+    };
+    const auto hide = [&](UINT id) {
+        if (const auto item = GetDlgItem(optionsWindow_, id); item && IsWindowVisible(item)) {
             if (hovered_ == item) hovered_ = nullptr;
             ShowWindow(item, SW_HIDE);
         }
+    };
+    if (parameterTool_ == EditorAction::Arrow) place(ArrowButton, L"箭头方向", L"选择箭头方向", ToPixels(PreviewCellDip, dpi_));
+    else hide(ArrowButton);
+    if (HasStroke(parameterTool_)) place(StrokeButton, L"线型", L"实线、虚线或点线", ToPixels(PreviewCellDip, dpi_));
+    else hide(StrokeButton);
+
+    for (const auto id : {StrokeButton, ArrowButton}) {
+        if (const auto button = GetDlgItem(optionsWindow_, id)) InvalidateRect(button, nullptr, FALSE);
     }
-    const auto label = std::wstring(SizesFor(parameterTool_).label) + L"  " +
+    const auto label = std::wstring(SizesFor(parameterTool_).label) + L" " +
         std::to_wstring(DisplaySize(parameterTool_, parameters_)) + L" px";
-    const int left = drawColors ? band.left + cell * static_cast<int>(std::size(Colors)) + ToPixels(7, dpi_) : band.left;
-    PlaceButton(optionsWindow_, SizeButton, label.c_str(), L"调整当前工具大小", {left, band.top, band.right, band.bottom});
+    place(SizeButton, label.c_str(), L"选择大小", ToPixels(SizeCellDip, dpi_));
+    if (mosaic) {
+        hide(CustomColorButton);
+        for (size_t i = 0; i < std::size(Colors); ++i) hide(FirstColor + static_cast<UINT>(i));
+        mosaicSlider_ = {x, band.top, band.right, band.bottom};
+        const RECT bounds{mosaicSlider_.left, mosaicSlider_.top, mosaicSlider_.right, mosaicSlider_.bottom};
+        InvalidateRect(optionsWindow_, &bounds, FALSE);
+    } else {
+        mosaicSlider_ = {};
+        place(CustomColorButton, L"自定义颜色", L"选择自定义颜色", cell);
+        for (size_t i = 0; i < std::size(Colors); ++i) {
+            place(FirstColor + static_cast<UINT>(i), Colors[i].label, Colors[i].label, cell);
+        }
+    }
 }
 
-/// Paint the swatch itself and outline the currently selected color.
+/// Draw the current choices, including samples of the chosen stroke and arrow.
 void AnnotationToolbar::DrawParameter(const DRAWITEMSTRUCT& item) {
     const auto dc = item.hDC;
     const int saved = SaveDC(dc);
@@ -636,46 +738,129 @@ void AnnotationToolbar::DrawParameter(const DRAWITEMSTRUCT& item) {
     const bool hover = hovered_ == item.hwndItem;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     FillColor(dc, bounds, pressed ? Pressed : hover ? Hover : Panel);
-    if (item.CtlID == SizeButton) {
-        wchar_t title[48]{};
-        GetWindowTextW(item.hwndItem, title, static_cast<int>(std::size(title)));
-        auto font = paint_->textFont ? static_cast<HGDIOBJ>(paint_->textFont) : GetStockObject(DEFAULT_GUI_FONT);
+    const bool isPreview = item.CtlID == StrokeButton || item.CtlID == ArrowButton;
+    if (item.CtlID == SizeButton || isPreview) {
+        const auto font = paint_->textFont ? static_cast<HGDIOBJ>(paint_->textFont) : GetStockObject(DEFAULT_GUI_FONT);
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, GdiColor(Text));
-        DrawTextW(dc, title, -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+        auto textRect = bounds;
+        textRect.right -= ToPixels(12, dpi_);
+        if (isPreview) {
+            const int from = bounds.left + ToPixels(8, dpi_);
+            const int to = textRect.right - ToPixels(5, dpi_);
+            const int y = (bounds.top + bounds.bottom) / 2;
+            const int pattern = parameters_.stroke == StrokePattern::Dash ? PS_DASH
+                : parameters_.stroke == StrokePattern::Dot ? PS_DOT : PS_SOLID;
+            const auto pen = CreatePen(item.CtlID == StrokeButton ? pattern : PS_SOLID, 1, GdiColor(Text));
+            if (pen) {
+                const auto old = SelectObject(dc, pen);
+                MoveToEx(dc, from, y, nullptr);
+                LineTo(dc, to, y);
+                if (item.CtlID == ArrowButton) {
+                    const int length = ToPixels(5, dpi_);
+                    const auto arrow = [&](int x, int direction) {
+                        MoveToEx(dc, x + direction * length, y - length, nullptr);
+                        LineTo(dc, x, y);
+                        LineTo(dc, x + direction * length, y + length);
+                    };
+                    if (parameters_.arrowEnds != ArrowEnds::Start) arrow(to, -1);
+                    if (parameters_.arrowEnds != ArrowEnds::End) arrow(from, 1);
+                }
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        } else {
+            wchar_t title[48]{};
+            GetWindowTextW(item.hwndItem, title, static_cast<int>(std::size(title)));
+            DrawTextW(dc, title, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+        }
+        RECT arrowRect{textRect.right, bounds.top, bounds.right, bounds.bottom};
+        SetTextColor(dc, GdiColor(Muted));
+        DrawTextW(dc, L"▾", 1, &arrowRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        FillColor(dc, {bounds.right - 1, bounds.top + ToPixels(4, dpi_), bounds.right,
+                      bounds.bottom - ToPixels(4, dpi_)}, Border);
     } else {
-        const auto color = Colors[item.CtlID - FirstColor].color;
-        const bool chosen = color == parameters_.color;
-        const LONG inset = ToPixels(5, dpi_);
-        InflateRect(&bounds, -inset, -inset);
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, RGB(color.red, color.green, color.blue));
-        SetDCPenColor(dc, GdiColor(chosen ? Accent : Border));
-        Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        const bool custom = item.CtlID == CustomColorButton;
+        const auto color = custom ? parameters_.color : Colors[item.CtlID - FirstColor].color;
+        const bool fixedColor = std::ranges::any_of(Colors, [&](const auto& option) { return option.color == color; });
+        const bool chosen = custom ? !fixedColor : color == parameters_.color;
+        const int edge = std::min(bounds.right - bounds.left, bounds.bottom - bounds.top) - ToPixels(5, dpi_);
+        const int left = (bounds.left + bounds.right - edge) / 2;
+        const int top = (bounds.top + bounds.bottom - edge) / 2;
+        RECT sample{left, top, left + edge, top + edge};
+        const unsigned rgb = (static_cast<unsigned>(color.red) << 16) |
+                             (static_cast<unsigned>(color.green) << 8) | color.blue;
+        FillColor(dc, sample, rgb);
+        SetDCBrushColor(dc, GdiColor(chosen ? Accent : Muted));
+        FrameRect(dc, &sample, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         if (chosen) {
-            InflateRect(&bounds, -1, -1);
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+            InflateRect(&sample, -1, -1);
+            SetDCBrushColor(dc, GdiColor(Text));
+            FrameRect(dc, &sample, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+        if (custom) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, GdiColor(color.red + color.green + color.blue > 415 ? Shade : Text));
+            DrawTextW(dc, L"+", 1, &sample, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
     }
     RestoreDC(dc, saved);
 }
 
-void AnnotationToolbar::OpenSizeMenu() {
-    RECT bounds{};
-    if (!GetWindowRect(GetDlgItem(optionsWindow_, SizeButton), &bounds)) return;
+/// Update the mosaic strength and preview it without adding intermediate history entries.
+void AnnotationToolbar::UpdateMosaic(PointPx point, bool preview) {
+    if (!optionsWindow_ || mosaicSlider_.Empty()) return;
+    const int padding = ToPixels(9, dpi_);
+    const int left = mosaicSlider_.left + padding;
+    const int right = mosaicSlider_.right - padding;
+    if (left >= right) return;
+    const int offset = std::clamp(point.x, left, right) - left;
+    parameters_.mosaicBlock = MosaicMinimum + static_cast<unsigned>(
+        MulDiv(offset, static_cast<int>(MosaicMaximum - MosaicMinimum), right - left));
+    const auto label = L"块大小 " + std::to_wstring(parameters_.mosaicBlock) + L" px";
+    SetDlgItemTextW(optionsWindow_, SizeButton, label.c_str());
+    const RECT rect{mosaicSlider_.left, mosaicSlider_.top, mosaicSlider_.right, mosaicSlider_.bottom};
+    InvalidateRect(optionsWindow_, &rect, FALSE);
+    parameterChanged_(EditorAction::Mosaic, parameters_, preview);
+}
+
+/// Open parameter popups on the overlay thread after the activating click has completed.
+void AnnotationToolbar::OpenParameterMenu(UINT control) {
+    if (MenuOpen() || !HasParameters(parameterTool_)) return;
+    const HWND owner = menuOwner_();
+    if (!owner) return;
     const auto active = parameterTool_;
     const auto parameters = parameters_;
     const auto changed = parameterChanged_;
-    const auto items = SizeMenu(active, parameters);
-    const auto foreground = GetForegroundWindow();
-    const HWND owner = foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId()
-        ? foreground : window_;
-    const auto command = ShowContextMenu(owner, {bounds.right, bounds.bottom}, items,
-        {TPM_RIGHTALIGN | TPM_VERTICAL, RectPx{bounds.left, bounds.top, bounds.right, bounds.bottom}});
-    if (const auto value = ChooseParameter(active, parameters, command)) changed(active, *value);
+    const auto tracking = menuOpen_;
+    if (control == CustomColorButton) {
+        std::array<COLORREF, 16> colors{};
+        CHOOSECOLORW picker{sizeof(picker)};
+        picker.hwndOwner = owner;
+        picker.rgbResult = RGB(parameters.color.red, parameters.color.green, parameters.color.blue);
+        picker.lpCustColors = colors.data();
+        picker.Flags = CC_RGBINIT | CC_FULLOPEN;
+        *tracking = true;
+        const bool chosen = ChooseColorW(&picker) != FALSE;
+        *tracking = false;
+        if (chosen) {
+            auto updated = parameters;
+            updated.color = {GetBValue(picker.rgbResult), GetGValue(picker.rgbResult), GetRValue(picker.rgbResult), parameters.color.alpha};
+            changed(active, updated, false);
+        }
+        return;
+    }
+    RECT bounds{};
+    if (!GetWindowRect(GetDlgItem(optionsWindow_, control), &bounds)) return;
+    const auto items = control == StrokeButton ? StyleMenu(FirstPattern, PatternNames, static_cast<size_t>(parameters.stroke))
+        : control == ArrowButton ? StyleMenu(FirstArrow, ArrowNames, static_cast<size_t>(parameters.arrowEnds))
+        : SizeMenu(active, parameters);
+    *tracking = true;
+    const auto command = ShowContextMenu(owner, {bounds.left, bounds.bottom}, items,
+        {TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL, RectPx{bounds.left, bounds.top, bounds.right, bounds.bottom}});
+    *tracking = false;
+    if (const auto value = ChooseParameter(active, parameters, command)) changed(active, *value, false);
 }
 
 /// Paint the rounded panel and visual gaps between button groups.
@@ -693,10 +878,33 @@ void AnnotationToolbar::DrawBackground(HWND window) {
     SelectObject(dc, brush);
     SelectObject(dc, pen);
     if (window == window_) {
-        const int inset = ToPixels(12, dpi_);
-        for (int x : layout_.dividers) {
-            FillColor(dc, {x, inset, x + 1, rect.bottom - inset}, Border);
+        const int x = (layout_.grip.left + layout_.grip.right) / 2;
+        const int y = (layout_.grip.top + layout_.grip.bottom) / 2;
+        const int step = ToPixels(4, dpi_);
+        if (!layout_.grip.Empty()) {
+            for (int row : {-1, 0, 1}) {
+                for (int side : {-1, 1}) {
+                    const int dot = x + side * ToPixels(2, dpi_);
+                    const int top = y + row * step;
+                    FillColor(dc, {dot, top, dot + ToPixels(2, dpi_), top + ToPixels(2, dpi_)}, Muted);
+                }
+            }
         }
+        const int inset = ToPixels(12, dpi_);
+        for (int divider : layout_.dividers) {
+            FillColor(dc, {divider, inset, divider + 1, rect.bottom - inset}, Border);
+        }
+    } else if (window == optionsWindow_ && !mosaicSlider_.Empty()) {
+        const int padding = ToPixels(9, dpi_);
+        const int left = mosaicSlider_.left + padding;
+        const int right = mosaicSlider_.right - padding;
+        const int middle = (mosaicSlider_.top + mosaicSlider_.bottom) / 2;
+        const int value = static_cast<int>(std::clamp(parameters_.mosaicBlock, MosaicMinimum, MosaicMaximum) - MosaicMinimum);
+        const int knob = left + MulDiv(value, right - left, MosaicMaximum - MosaicMinimum);
+        FillColor(dc, {left, middle - 1, right, middle + 2}, Border);
+        FillColor(dc, {left, middle - 1, knob, middle + 2}, Accent);
+        const int radius = ToPixels(5, dpi_);
+        FillColor(dc, {knob - radius, middle - radius, knob + radius, middle + radius}, Text);
     }
     EndPaint(window, &paint);
 }
@@ -737,12 +945,15 @@ void AnnotationToolbar::ShowText(PointPx anchor, std::function<void(std::wstring
 }
 
 void AnnotationToolbar::Close() noexcept {
+    draggingMosaic_ = draggingToolbar_ = false;
     if (textWindow_) DestroyWindow(textWindow_);
     if (tooltip_) DestroyWindow(tooltip_);
     if (optionsWindow_) DestroyWindow(optionsWindow_);
     if (quickWindow_) DestroyWindow(quickWindow_);
     if (window_) DestroyWindow(window_);
     optionsWindow_ = quickWindow_ = tooltip_ = nullptr;
+    mosaicSlider_ = {};
+    toolbarOffset_ = {};
     hovered_ = nullptr;
     window_ = nullptr;
     submit_ = {};
@@ -783,15 +994,106 @@ LRESULT CALLBACK AnnotationToolbar::WindowProc(HWND window, UINT message, WPARAM
     switch (message) {
     case WM_PAINT: self->DrawBackground(window); return 0;
     case WM_DRAWITEM: self->DrawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)); return TRUE;
-    case WM_CONTEXTMENU: self->OpenMenu(ContextMenuPoint(window, lParam)); return 0;
+    case WM_CONTEXTMENU:
+        self->menuAnchor_ = ContextMenuPoint(window, lParam);
+        PostMessageW(self->window_, DeferredToolbarMenu, MoreButton, 0);
+        return 0;
+    case DeferredToolbarMenu:
+        if (!self->MenuOpen()) {
+            if (wParam == MoreButton) self->OpenMenu(std::exchange(self->menuAnchor_, std::nullopt));
+            else self->OpenParameterMenu(static_cast<UINT>(wParam));
+        }
+        return 0;
+    case WM_SETCURSOR: {
+        POINT point{};
+        GetCursorPos(&point);
+        ScreenToClient(window, &point);
+        if (window == self->window_ && (self->draggingToolbar_ || self->layout_.grip.Contains({point.x, point.y}))) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDBLCLK:
+        if (window == self->window_ && self->layout_.grip.Contains({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            self->toolbarOffset_ = {};
+            const auto rect = self->layout_.window;
+            self->MoveToolbar(PlaceToolbar(self->workArea_, self->selectionScreen_, {rect.Width(), rect.Height()}, self->dpi_));
+            return 0;
+        }
+        [[fallthrough]];
+    case WM_LBUTTONDOWN: {
+        const PointPx point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (window == self->window_ && self->layout_.grip.Contains(point)) {
+            POINT screen{point.x, point.y};
+            ClientToScreen(window, &screen);
+            self->dragStartPointer_ = {screen.x, screen.y};
+            self->dragStartWindow_ = self->layout_.window;
+            self->draggingToolbar_ = true;
+            SetCapture(window);
+            return 0;
+        }
+        if (window == self->optionsWindow_ && self->mosaicSlider_.Contains(point)) {
+            self->mosaicStart_ = self->parameters_.mosaicBlock;
+            self->draggingMosaic_ = true;
+            SetCapture(window);
+            self->UpdateMosaic(point, true);
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+        if (self->draggingToolbar_ && window == self->window_) {
+            POINT screen{};
+            GetCursorPos(&screen);
+            const auto start = self->dragStartWindow_;
+            const auto work = self->workArea_;
+            const int x = std::clamp(start.left + static_cast<int>(screen.x) - self->dragStartPointer_.x, work.left, work.right - start.Width());
+            const int y = std::clamp(start.top + static_cast<int>(screen.y) - self->dragStartPointer_.y, work.top, work.bottom - start.Height());
+            const auto automatic = PlaceToolbar(work, self->selectionScreen_, {start.Width(), start.Height()}, self->dpi_);
+            if (!automatic.Empty()) {
+                self->toolbarOffset_ = {x - automatic.left, y - automatic.top};
+                self->MoveToolbar(Offset(start, x - start.left, y - start.top));
+            }
+            return 0;
+        }
+        if (self->draggingMosaic_ && window == self->optionsWindow_) {
+            self->UpdateMosaic({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, true);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (self->draggingToolbar_ && window == self->window_) {
+            self->draggingToolbar_ = false;
+            ReleaseCapture();
+            return 0;
+        }
+        if (self->draggingMosaic_ && window == self->optionsWindow_) {
+            self->draggingMosaic_ = false;
+            ReleaseCapture();
+            self->UpdateMosaic({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, false);
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (window == self->window_) self->draggingToolbar_ = false;
+        if (window == self->optionsWindow_ && self->draggingMosaic_) {
+            self->draggingMosaic_ = false;
+            self->parameters_.mosaicBlock = self->mosaicStart_;
+            self->parametersDirty_ = true;
+            self->parameterChanged_(EditorAction::Mosaic, self->parameters_, false);
+        }
+        break;
     case WM_COMMAND: {
         const UINT id = LOWORD(wParam);
         if (HIWORD(wParam) != BN_CLICKED || !lParam) break;
-        if (id == MoreButton) self->OpenMenu();
-        else if (id == SizeButton) self->OpenSizeMenu();
+        if (id == MoreButton || id == SizeButton || id == StrokeButton || id == ArrowButton || id == CustomColorButton) {
+            self->menuAnchor_.reset();
+            PostMessageW(self->window_, DeferredToolbarMenu, id, 0);
+        }
         else if (id >= FirstColor && id < FirstColor + std::size(Colors)) {
             if (const auto value = ChooseParameter(self->parameterTool_, self->parameters_, id)) {
-                self->parameterChanged_(self->parameterTool_, *value);
+                self->parameterChanged_(self->parameterTool_, *value, false);
             }
         } else if (id >= FirstButton && id < FirstButton + std::size(Buttons)) {
             self->action_(Buttons[id - FirstButton].spec.action);
@@ -814,7 +1116,7 @@ void AnnotationToolbar::LayoutTextControls(HWND window) {
     MoveWindow(edit_, px(12), px(16), std::max(1, buttonLeft - px(20)), px(30), TRUE);
     MoveWindow(add, buttonLeft, px(16), buttonRight - buttonLeft, px(30), TRUE);
     const auto font = CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, CaptureFont);
     if (font) {
         SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SendMessageW(add, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
