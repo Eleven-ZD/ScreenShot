@@ -19,7 +19,7 @@ enum : UINT {
     HotkeyLabel, HotkeyField, HotkeyHint, PinBorderLabel, PinBorderValue, FolderLabel, FolderField, BrowseCommand, OpenFolderCommand,
     ModeLabel, ModeValue, SnapLabel, SnapValue, ZoomLabel, ZoomValue, BorderLabel, BorderValue, FormatLabel, FormatValue,
     KeepLabel, KeepValue, OcrCopyLabel, OcrCopyValue, AfterLabel, AfterValue, AfterHint, DelayLabel, DelayValue,
-    AudioLabel, AudioValue, AudioHint, HintsLabel, HintsValue,
+    AudioLabel, AudioValue, FpsLabel, FpsValue, AudioHint, HintsLabel, HintsValue,
     SectionHeading
 };
 
@@ -51,7 +51,7 @@ static_assert(AfterNames.size() == AfterHints.size() && AfterNames.size() == sta
 constexpr std::array<const wchar_t*, 4> Delays{L"立即", L"3 秒", L"5 秒", L"10 秒"};
 constexpr std::array<const wchar_t*, 2> Flags{L"关闭", L"开启"};
 constexpr std::array ChoiceButtons{ModeValue, SnapValue, ZoomValue, BorderValue, FormatValue,
-                                   KeepValue, OcrCopyValue, AfterValue, DelayValue, AudioValue, HintsValue, PinBorderValue};
+                                   KeepValue, OcrCopyValue, AfterValue, DelayValue, AudioValue, FpsValue, HintsValue, PinBorderValue};
 
 std::wstring ControlText(HWND control) {
     const int length = GetWindowTextLengthW(control);
@@ -182,7 +182,9 @@ void SettingsWindow::CreateControls() {
     style_.Button(L"", DelayValue);
     label(AudioLabel, L"录屏首选音源");
     style_.Button(L"", AudioValue);
-    label(AudioHint, L"直接录屏使用此音源。也可为单次录屏另选。");
+    label(FpsLabel, L"默认录屏帧率");
+    style_.Button(L"", FpsValue);
+    label(AudioHint, L"音源和帧率也可在开始录屏前另选。");
     label(HintsLabel, L"显示操作提示");
     style_.Button(L"", HintsValue);
     label(Status, L"");
@@ -259,7 +261,8 @@ void SettingsWindow::Layout() {
     option(OcrCopyLabel, OcrCopyValue, top + 5 * row);
 
     option(AudioLabel, AudioValue, top);
-    move(AudioHint, left, top + row + px(7), insideWidth, px(24));
+    option(FpsLabel, FpsValue, top + row);
+    move(AudioHint, left, top + 2 * row + px(7), insideWidth, px(24));
     option(HintsLabel, HintsValue, top);
 
     move(Status, margin, footer - px(24), right - margin, px(22));
@@ -340,6 +343,7 @@ void SettingsWindow::Refresh() {
     SetDlgItemTextW(window_, AfterHint, AfterHints[static_cast<size_t>(draft_.afterCapture)]);
     SetDlgItemTextW(window_, DelayValue, Delays[static_cast<size_t>(draft_.captureDelay)]);
     SetDlgItemTextW(window_, AudioValue, Audio[static_cast<size_t>(draft_.recordingAudio)]);
+    SetDlgItemTextW(window_, FpsValue, (std::to_wstring(draft_.recordingFps) + L" FPS").c_str());
     SetDlgItemTextW(window_, HintsValue, Flags[draft_.showHints]);
     const bool validKey = draft_.captureHotkey.modifiers && draft_.captureHotkey.virtualKey;
     const bool validPath = draft_.saveDirectory.is_absolute();
@@ -355,12 +359,18 @@ void SettingsWindow::Refresh() {
 void SettingsWindow::Choose(UINT command) {
     std::span<const wchar_t* const> choices;
     size_t current{};
+    std::vector<ContextMenuItem> items;
     switch (command) {
     case ModeValue: choices = Modes; current = static_cast<size_t>(draft_.selectionMode); break;
     case FormatValue: choices = Formats; current = static_cast<size_t>(draft_.quickSaveFormat); break;
     case AfterValue: choices = AfterNames; current = static_cast<size_t>(draft_.afterCapture); break;
     case DelayValue: choices = Delays; current = static_cast<size_t>(draft_.captureDelay); break;
     case AudioValue: choices = Audio; current = static_cast<size_t>(draft_.recordingAudio); break;
+    case FpsValue:
+        for (const auto fps : RecordingFrameRates) {
+            items.emplace_back(fps, std::to_wstring(fps) + L" FPS", L"", true, fps == draft_.recordingFps);
+        }
+        break;
     case SnapValue: choices = Flags; current = draft_.snapToWindows; break;
     case ZoomValue: choices = Flags; current = draft_.showMagnifier; break;
     case BorderValue: choices = Borders; current = static_cast<size_t>(draft_.selectionBorder); break;
@@ -370,7 +380,6 @@ void SettingsWindow::Choose(UINT command) {
     case HintsValue: choices = Flags; current = draft_.showHints; break;
     default: return;
     }
-    std::vector<ContextMenuItem> items;
     for (size_t i = 0; i < choices.size(); ++i) {
         items.emplace_back(static_cast<UINT>(i + 1), choices[i], L"", true, i == current);
     }
@@ -387,6 +396,7 @@ void SettingsWindow::Choose(UINT command) {
     case AfterValue: draft_.afterCapture = static_cast<AfterCaptureMode>(value); break;
     case DelayValue: draft_.captureDelay = static_cast<CaptureDelay>(value); break;
     case AudioValue: draft_.recordingAudio = static_cast<RecordingAudio>(value); break;
+    case FpsValue: draft_.recordingFps = choice; break;
     case SnapValue: draft_.snapToWindows = value != 0; break;
     case ZoomValue: draft_.showMagnifier = value != 0; break;
     case BorderValue: draft_.selectionBorder = static_cast<SelectionBorder>(value); break;

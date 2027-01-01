@@ -80,6 +80,19 @@ Result<RecognitionResult> ReadText(const RecognitionRequest& request, const Rast
     engine.SetPageSegMode(tesseract::PSM_AUTO);
     engine.SetImage(raster.grayscale.data(), raster.width, raster.height, 1, raster.width);
     engine.SetSourceResolution(144);
+    if (raster.width / raster.height >= 3 && !stop.stop_requested()) {
+        // Automatic layout can split one mixed-language line into separate blocks.
+        engine.SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
+        std::unique_ptr<tesseract::PageIterator> layout(engine.AnalyseLayout());
+        const bool singleLine = layout && !layout->Empty(tesseract::RIL_TEXTLINE) &&
+                                !layout->Next(tesseract::RIL_TEXTLINE);
+        layout.reset();
+        if (!singleLine) {
+            engine.SetPageSegMode(tesseract::PSM_AUTO);
+            engine.SetRectangle(0, 0, raster.width, raster.height);
+        }
+    }
+    if (stop.stop_requested()) return Failure{E_ABORT, L"识别已取消。"};
     tesseract::ETEXT_DESC monitor;
     monitor.cancel = CancelOcr;
     monitor.cancel_this = &stop;

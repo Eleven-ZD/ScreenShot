@@ -45,21 +45,27 @@ StitchResult ScrollStitcher::Inspect(const CpuImage& viewport) const {
     for (int delta = 1; delta <= end - first - minimum; ++delta) {
         const int overlap = end - first - delta;
         const int count = std::min(24, overlap);
-        int sum{};
+        int forward{};
+        int backward{};
         for (int i = 0; i < count; ++i) {
             const int line = first + (i * 2 + 1) * overlap / (count * 2);
-            sum += LineError(previous_, viewport, direction_, line + delta, line, thickness);
+            forward += LineError(previous_, viewport, direction_, line + delta, line, thickness);
+            backward += LineError(previous_, viewport, direction_, line, line + delta, thickness);
         }
-        const double average = sum / (count * 10.0);
-        if (average < best) {
-            second = best;
-            best = average;
-            shift = delta;
-        } else if (average < second) second = average;
+        const auto consider = [&](int candidate, int error) {
+            const double average = error / (count * 10.0);
+            if (average < best) {
+                second = best;
+                best = average;
+                shift = candidate;
+            } else if (average < second) second = average;
+        };
+        consider(delta, forward);
+        consider(-delta, backward);
     }
     if (!shift || best > 14.0) return {StitchKind::NoOverlap};
     if (second - best < 1.1) return {StitchKind::Ambiguous};
-    return {StitchKind::Appended, end - shift, extent - end};
+    return {StitchKind::Appended, shift, first, extent - end};
 }
 
 StitchResult ScrollStitcher::Push(const CpuImage& viewport) {

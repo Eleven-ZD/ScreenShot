@@ -81,6 +81,7 @@ private:
     float opacity_{1};
     float zoom_{1};
     ImageBorder border_{ImageBorder::Blue};
+    std::optional<PointPx> dragStart_;
     bool undoApplyAvailable_{};
     bool visible_{true};
 };

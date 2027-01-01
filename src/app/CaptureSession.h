@@ -57,6 +57,7 @@ public:
     void CloseAllPins();
     void SetPinBorder(ImageBorder border);
     void FinishLive();
+    bool ReadyToRecord() const noexcept;
     void CancelLive();
     bool CanControlLive() const noexcept;
     void SaveLongCapture();

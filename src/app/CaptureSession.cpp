@@ -1324,8 +1324,6 @@ void CaptureSession::Key(UINT key, bool control, bool shift, bool alt) {
         case VK_OEM_6: if (!shift) AdjustToolSize(1); return;
         case VK_TAB: if (!inlineRecognition_ && !shift) Edit(EditorAction::Select); return;
         case 'V': Edit(EditorAction::Select); return;
-        case 'R': Edit(EditorAction::Rectangle); return;
-        case 'E': Edit(EditorAction::Ellipse); return;
         case 'A': if (shift) Edit(EditorAction::Arrow); return;
         case 'P': Edit(EditorAction::Pen); return;
         case 'H': Edit(EditorAction::Highlighter); return;
@@ -2174,14 +2172,20 @@ void CaptureSession::StartLive(LiveMode mode, bool chooseAudio) {
     const bool scrolling = mode == LiveMode::Scroll;
     auto direction = ScrollDirection::Vertical;
     auto audio = preferences_.recordingAudio;
+    auto fps = preferences_.recordingFps;
     if (scrolling || chooseAudio) {
         const ContextMenuItem scroll[]{{1, L"纵向长截图"}, {2, L"横向长截图"}};
-        const ContextMenuItem record[]{
+        ContextMenuItem record[]{
             {1, L"静音录制", {}, true, audio == RecordingAudio::Silent},
             {2, L"录制系统声音", {}, true, audio == RecordingAudio::System},
             {3, L"录制麦克风", {}, true, audio == RecordingAudio::Microphone},
-            {4, L"录制系统声音和麦克风", {}, true, audio == RecordingAudio::Both}
+            {4, L"录制系统声音和麦克风", {}, true, audio == RecordingAudio::Both},
+            {},
+            {0, L"按指定帧率录屏（使用默认音源）"}
         };
+        for (const auto rate : RecordingFrameRates) {
+            record[5].children.emplace_back(rate, std::to_wstring(rate) + L" FPS", L"", true, rate == fps);
+        }
         const auto expected = sessionId_;
         busy_ = true;
         const HWND foreground = GetForegroundWindow();
@@ -2195,7 +2199,10 @@ void CaptureSession::StartLive(LiveMode mode, bool chooseAudio) {
             return;
         }
         if (scrolling && choice == 2) direction = ScrollDirection::Horizontal;
-        if (!scrolling) audio = static_cast<RecordingAudio>(choice - 1);
+        if (!scrolling) {
+            if (choice <= 4) audio = static_cast<RecordingAudio>(choice - 1);
+            else fps = choice;
+        }
     }
     if (!ConfirmDiscard(L"完成采集后会打开新结果，当前未保存的编辑将被释放。取消采集可返回。继续？")) return;
     CancelRecognition();
@@ -2203,7 +2210,7 @@ void CaptureSession::StartLive(LiveMode mode, bool chooseAudio) {
     configuration.includeCursor = !scrolling;
     const bool system = !scrolling && (audio == RecordingAudio::System || audio == RecordingAudio::Both);
     const bool microphone = !scrolling && (audio == RecordingAudio::Microphone || audio == RecordingAudio::Both);
-    const RecordingOptions options{RecordingExtent(configuration.region), 30, system, microphone};
+    const RecordingOptions options{RecordingExtent(configuration.region), fps, system, microphone};
     const auto id = ++sessionId_;
     timing_ = {};
     drag_ = Drag::None;
@@ -2219,7 +2226,7 @@ void CaptureSession::StartLive(LiveMode mode, bool chooseAudio) {
         notice_(L"无法打开连续采集控制窗口。");
         RestoreEditor();
     } else if (result == S_FALSE) {
-        notice_(L"连续采集已开始。可以从托盘结束采集。");
+        notice_(scrolling ? L"连续采集已开始。可以从托盘结束采集。" : L"录屏已经就绪。可以从托盘开始录屏。");
     }
 }
 
@@ -2228,7 +2235,13 @@ bool CaptureSession::CanControlLive() const noexcept {
 }
 
 void CaptureSession::FinishLive() {
-    if (CanControlLive()) live_->Finish();
+    if (!CanControlLive()) return;
+    if (live_->ReadyToRecord()) live_->BeginRecording();
+    else live_->Finish();
+}
+
+bool CaptureSession::ReadyToRecord() const noexcept {
+    return live_ && live_->ReadyToRecord();
 }
 
 void CaptureSession::CancelLive() {

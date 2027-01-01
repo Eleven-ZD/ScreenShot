@@ -4,10 +4,12 @@
 #include "ui/ToolbarIcons.h"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
+#include <string_view>
 
 namespace screenshot {
 namespace {
@@ -16,11 +18,14 @@ using namespace capture_ui;
 
 constexpr unsigned MenuSurface = 0x202B36;
 constexpr unsigned MenuHover = 0x2F4357;
+constexpr unsigned TraySurface = 0x25272C;
+constexpr unsigned TrayHover = 0x353942;
+constexpr unsigned TrayBorder = 0x474B54;
+constexpr wchar_t PopupStyled[] = L"ScreenshotTool.FluentTrayMenu";
+thread_local UINT_PTR trayStyleTimer{};
 constexpr int LabelInset = 36;
 constexpr int TrailingInset = 14;
 constexpr int ShortcutGap = 18;
-constexpr int StrokeSampleWidth = 64;
-constexpr int StrokeSampleGap = 12;
 
 COLORREF GdiColor(unsigned color) {
     return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
@@ -45,9 +50,42 @@ bool Separator(const ContextMenuItem& item) {
     return !item.id && item.label.empty() && item.children.empty();
 }
 
+/// Apply the frame to each native popup on this thread, including nested menus.
+BOOL CALLBACK StyleTrayPopup(HWND popup, LPARAM) {
+    if (!IsWindowVisible(popup) || GetPropW(popup, PopupStyled)) return TRUE;
+    wchar_t name[12]{};
+    GetClassNameW(popup, name, static_cast<int>(std::size(name)));
+    if (std::wstring_view(name) != L"#32768") return TRUE;
+
+    constexpr BOOL dark = TRUE;
+    constexpr auto rendering = DWMNCRP_ENABLED;
+    constexpr auto corners = DWMWCP_ROUNDSMALL;
+    const auto border = GdiColor(TrayBorder);
+    DwmSetWindowAttribute(popup, DWMWA_NCRENDERING_POLICY, &rendering, sizeof(rendering));
+    DwmSetWindowAttribute(popup, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(popup, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    DwmSetWindowAttribute(popup, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+
+    // The native menu class supplies its shadow. Clip only the popup itself.
+    RECT bounds{};
+    if (GetWindowRect(popup, &bounds)) {
+        const int diameter = ToPixels(16, MenuDpi(popup, {bounds.left, bounds.top}));
+        if (const auto clip = CreateRoundRectRgn(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top, diameter, diameter)) {
+            if (SetWindowRgn(popup, clip, TRUE)) SetPropW(popup, PopupStyled, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
+            else DeleteObject(clip);
+        }
+    }
+    return TRUE;
+}
+
+void CALLBACK StyleTrayPopups(HWND, UINT, UINT_PTR timer, DWORD) {
+    if (timer == trayStyleTimer) EnumThreadWindows(GetCurrentThreadId(), StyleTrayPopup, 0);
+}
+
 struct MenuSession {
     HWND owner;
     UINT dpi;
+    bool fluentFrame;
     HMENU menu{};
     HFONT font{};
     HFONT shortcutFont{};
@@ -67,6 +105,10 @@ struct MenuSession {
 
     int Px(int dip) const { return ToPixels(dip, dpi); }
 
+    bool HasSampleOnly(const ContextMenuItem& item) const {
+        return item.strokeSample || item.colorSample || (item.sampleIcon != ToolbarGlyph{} && iconFont);
+    }
+
     /// Install owner-draw for the duration of the popup and use system colors in high contrast.
     void EnableStyle() {
         if (HighContrast()) return;
@@ -78,8 +120,8 @@ struct MenuSession {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         shortcutFont = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        iconFont = CreateToolbarIconFont(Px(16));
-        background = CreateSolidBrush(GdiColor(MenuSurface));
+        iconFont = CreateToolbarIconFont(Px(MenuIconDip));
+        background = CreateSolidBrush(GdiColor(fluentFrame ? TraySurface : MenuSurface));
         subclassed = font && background && SetWindowSubclass(owner, Proc,
             reinterpret_cast<UINT_PTR>(this), reinterpret_cast<DWORD_PTR>(this));
     }
@@ -139,6 +181,11 @@ struct MenuSession {
             measure.itemHeight = Px(9);
             return;
         }
+        if (HasSampleOnly(item)) {
+            measure.itemWidth = Px(112);
+            measure.itemHeight = Px(32);
+            return;
+        }
         SIZE title{};
         SIZE shortcut{};
         if (const HDC dc = GetDC(owner)) {
@@ -154,7 +201,7 @@ struct MenuSession {
         measure.itemHeight = std::max<UINT>(Px(32), std::max(title.cy, shortcut.cy) + Px(10));
         measure.itemWidth = std::max<UINT>(Px(136), title.cx + Px(LabelInset + TrailingInset) +
             (item.shortcut.empty() ? 0 : shortcut.cx + Px(ShortcutGap)) +
-            (item.strokeSample ? Px(StrokeSampleWidth + StrokeSampleGap) : item.aspectSample.x ? Px(32) : 0));
+            (item.aspectSample.x ? Px(32) : 0));
     }
 
     /// Draw a complete row within its native bounds.
@@ -168,21 +215,23 @@ struct MenuSession {
         if (Separator(item)) {
             const int center = (rect.top + rect.bottom) / 2;
             const RECT divider{rect.left + Px(12), center, rect.right - Px(12), center + 1};
-            SetDCBrushColor(dc, GdiColor(Border));
+            SetDCBrushColor(dc, GdiColor(fluentFrame ? TrayBorder : Border));
             FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         } else {
             const bool available = item.enabled && !(draw.itemState & (ODS_DISABLED | ODS_GRAYED));
             const bool selected = available && (draw.itemState & ODS_SELECTED);
-            if (selected) {
+            const bool sampleOnly = HasSampleOnly(item);
+            const bool activeSample = sampleOnly && item.checked && available;
+            if (selected || activeSample) {
                 SelectObject(dc, GetStockObject(DC_BRUSH));
                 SelectObject(dc, GetStockObject(NULL_PEN));
-                SetDCBrushColor(dc, GdiColor(MenuHover));
+                SetDCBrushColor(dc, GdiColor(activeSample ? Active : fluentFrame ? TrayHover : MenuHover));
                 RoundRect(dc, rect.left + Px(4), rect.top + Px(2), rect.right - Px(4), rect.bottom - Px(2),
                           Px(10), Px(10));
             }
             SetBkMode(dc, TRANSPARENT);
             const auto icon = item.checked ? ToolbarGlyph::Check : item.icon;
-            if (icon != ToolbarGlyph{}) {
+            if (!sampleOnly && icon != ToolbarGlyph{}) {
                 RECT image{rect.left + Px(9), rect.top, rect.left + Px(29), rect.bottom};
                 SetTextColor(dc, GdiColor(!available ? Disabled : selected || item.checked ? AccentHover : Muted));
                 if (!DrawToolbarGlyph(dc, iconFont, icon, image) && item.checked) {
@@ -191,11 +240,30 @@ struct MenuSession {
                 }
             }
             RECT title{rect.left + Px(LabelInset), rect.top, rect.right - Px(TrailingInset), rect.bottom};
+            SetTextColor(dc, GdiColor(!available ? Disabled : activeSample ? AccentHover : Text));
+            const int center = (rect.left + rect.right) / 2;
             if (item.strokeSample) {
-                const RECT sample{title.right - Px(StrokeSampleWidth), rect.top, title.right, rect.bottom};
+                const RECT sample{center - Px(26), rect.top, center + Px(26), rect.bottom};
                 DrawStrokeSample(dc, sample, *item.strokeSample, GdiColor(available ? AccentHover : Disabled), dpi);
-                title.right = sample.left - Px(StrokeSampleGap);
-            } else if (item.aspectSample.x) {
+                RestoreDC(dc, saved);
+                return;
+            }
+            if (item.colorSample) {
+                const int y = (rect.top + rect.bottom) / 2;
+                const RECT swatch{center - Px(10), y - Px(8), center + Px(10), y + Px(8)};
+                const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                SetDCBrushColor(dc, *item.colorSample);
+                FillRect(dc, &swatch, brush);
+                SetDCBrushColor(dc, GdiColor(item.checked ? AccentHover : Border));
+                FrameRect(dc, &swatch, brush);
+                RestoreDC(dc, saved);
+                return;
+            }
+            if (DrawToolbarGlyph(dc, iconFont, item.sampleIcon, rect)) {
+                RestoreDC(dc, saved);
+                return;
+            }
+            if (item.aspectSample.x) {
                 const auto ratio = item.aspectSample;
                 const int width = MulDiv(Px(22), ratio.x, std::max(ratio.x, ratio.y));
                 const int height = MulDiv(Px(22), ratio.y, std::max(ratio.x, ratio.y));
@@ -295,16 +363,18 @@ LRESULT CALLBACK EditMenuProc(HWND edit, UINT message, WPARAM wParam, LPARAM lPa
 UINT ShowContextMenu(HWND owner, PointPx anchor, std::span<const ContextMenuItem> items, ContextMenuPlacement placement) {
     static thread_local bool tracking{};
     if (!owner || items.empty() || tracking || GetWindowThreadProcessId(owner, nullptr) != GetCurrentThreadId()) return 0;
-    MenuSession session{owner, MenuDpi(owner, anchor)};
+    MenuSession session{owner, MenuDpi(owner, anchor), placement.fluentFrame};
     session.menu = CreatePopupMenu();
     if (!session.menu) return 0;
     session.EnableStyle();
     if (!session.Populate(session.menu, items)) return 0;
     TPMPARAMS params{sizeof(params)};
     if (const auto avoid = placement.exclude) params.rcExclude = {avoid->left, avoid->top, avoid->right, avoid->bottom};
+    if (session.subclassed && placement.fluentFrame) trayStyleTimer = SetTimer(nullptr, 0, 12, StyleTrayPopups);
     tracking = true;
     const auto command = TrackPopupMenuEx(session.menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | placement.alignment,
         anchor.x, anchor.y, owner, placement.exclude ? &params : nullptr);
+    if (trayStyleTimer) KillTimer(nullptr, std::exchange(trayStyleTimer, 0));
     tracking = false;
     return static_cast<UINT>(command);
 }

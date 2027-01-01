@@ -5,8 +5,8 @@
 namespace screenshot {
 
 enum class ScrollDirection { Vertical, Horizontal };
-enum class StitchKind { Appended, Unchanged, Ambiguous, NoOverlap };
-struct StitchResult { StitchKind kind; int sourceStart{}; int replaceTail{}; };
+enum class StitchKind { Appended, Revisited, Unchanged, Ambiguous, NoOverlap };
+struct StitchResult { StitchKind kind; int shift{}; int fixedLeading{}; int fixedTrailing{}; };
 
 /// Compare along one axis. Inspect does not advance the reference until storage commits.
 class ScrollStitcher {

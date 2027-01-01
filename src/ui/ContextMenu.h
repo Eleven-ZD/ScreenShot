@@ -27,6 +27,8 @@ struct ContextMenuItem {
     bool checked{};
     ToolbarGlyph icon{};
     std::optional<StrokePattern> strokeSample;
+    ToolbarGlyph sampleIcon{};
+    std::optional<COLORREF> colorSample;
     PointPx aspectSample;
     std::vector<ContextMenuItem> children;
 };
@@ -34,6 +36,7 @@ struct ContextMenuItem {
 struct ContextMenuPlacement {
     UINT alignment{TPM_LEFTALIGN | TPM_TOPALIGN};
     std::optional<RectPx> exclude;
+    bool fluentFrame{};
 };
 
 /// Show a styled native popup and return the selected command, or zero on dismissal.

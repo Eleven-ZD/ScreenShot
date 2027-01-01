@@ -6,16 +6,36 @@
 namespace screenshot {
 
 ScrollCaptureSession::ScrollCaptureSession(ScrollDirection direction)
-    : stitcher_(direction), store_(std::make_shared<ScrollTileStore>(direction)) {}
+    : direction_(direction), stitcher_(direction), store_(std::make_shared<ScrollTileStore>(direction)) {}
 
 ScrollUpdate ScrollCaptureSession::Push(CpuImage viewport) {
     const auto match = stitcher_.Inspect(viewport);
+    const auto bounds = store_->Bounds();
+    if (match.kind != StitchKind::Appended) return {match.kind, bounds, S_OK, viewport_};
+    const bool vertical = direction_ == ScrollDirection::Vertical;
+    const auto start = static_cast<int64_t>(vertical ? viewport_.top : viewport_.left) + match.shift;
+    const int extent = vertical ? viewport.height : viewport.width;
+    const auto end = start + extent;
+    if (start < INT_MIN || end > INT_MAX) return {match.kind, bounds, E_INVALIDARG, viewport_};
+
+    auto kind = match.kind;
     HRESULT result = S_OK;
-    if (match.kind == StitchKind::Appended) {
-        result = store_->Append(viewport, match.sourceStart, match.replaceTail);
-        if (SUCCEEDED(result)) stitcher_.Accept(std::move(viewport));
+    const int savedStart = vertical ? bounds.top : bounds.left;
+    const int savedEnd = vertical ? bounds.bottom : bounds.right;
+    if (start < savedStart) {
+        const auto added = static_cast<int>(savedStart - start);
+        result = store_->Prepend(viewport, added + match.fixedLeading, match.fixedLeading);
+    } else if (end > savedEnd) {
+        const auto added = static_cast<int>(end - savedEnd);
+        result = store_->Append(viewport, extent - added - match.fixedTrailing, match.fixedTrailing);
+    } else kind = StitchKind::Revisited;
+
+    if (SUCCEEDED(result)) {
+        viewport_ = vertical ? RectPx{0, static_cast<int>(start), viewport.width, static_cast<int>(end)}
+                             : RectPx{static_cast<int>(start), 0, static_cast<int>(end), viewport.height};
+        stitcher_.Accept(std::move(viewport));
     }
-    return {match.kind, store_->Bounds(), result};
+    return {kind, store_->Bounds(), result, viewport_};
 }
 
 CpuImage ScrollCaptureSession::Preview(int width, int height) const {

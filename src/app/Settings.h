@@ -4,6 +4,7 @@
 #include "editor/CaptureAppearance.h"
 #include "editor/SelectionInteraction.h"
 
+#include <array>
 #include <filesystem>
 
 namespace screenshot {
@@ -16,6 +17,7 @@ struct Hotkey {
 
 enum class QuickSaveFormat { Png, Jpeg };
 enum class RecordingAudio { Silent, System, Microphone, Both };
+inline constexpr std::array RecordingFrameRates{8u, 16u, 24u, 30u, 48u, 60u};
 enum class CaptureDelay { Immediate, Seconds3, Seconds5, Seconds10 };
 enum class AfterCaptureMode { Editor, ChooseAction, Copy, QuickSave, Pin };
 enum class SelectionBorder { Thin, Standard, Thick };
@@ -28,6 +30,7 @@ struct Settings {
     SelectionMode selectionMode{SelectionMode::Rectangle};
     QuickSaveFormat quickSaveFormat{QuickSaveFormat::Png};
     RecordingAudio recordingAudio{RecordingAudio::Silent};
+    unsigned recordingFps{30};
     CaptureDelay captureDelay{CaptureDelay::Immediate};
     AfterCaptureMode afterCapture{AfterCaptureMode::Editor};
     bool snapToWindows{true};

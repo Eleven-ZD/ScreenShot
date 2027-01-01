@@ -13,25 +13,56 @@ HRESULT ScrollTileStore::Append(const CpuImage& image, int sourceStart, int repl
     const int extent = vertical ? image.height : image.width;
     if (sourceStart < 0 || sourceStart >= extent || replaceTail > oldExtent ||
         (!bounds_.Empty() && (vertical ? image.width != bounds_.Width() : image.height != bounds_.Height()))) return E_INVALIDARG;
-    const int origin = oldExtent - replaceTail;
-    if (static_cast<int64_t>(origin) + extent - sourceStart > INT_MAX) return E_INVALIDARG;
+    const int origin = (vertical ? bounds_.bottom : bounds_.right) - replaceTail;
+    const auto end = static_cast<int64_t>(origin) + extent - sourceStart;
+    const auto begin = vertical ? bounds_.top : bounds_.left;
+    if (end > INT_MAX || end - begin > INT_MAX) return E_INVALIDARG;
+    const RectPx chunk = vertical ? RectPx{0, sourceStart, image.width, image.height}
+                                  : RectPx{sourceStart, 0, image.width, image.height};
+    const auto output = vertical ? RectPx{0, origin, chunk.Width(), static_cast<int>(end)}
+                                 : RectPx{origin, 0, static_cast<int>(end), chunk.Height()};
+    auto retained = bounds_;
+    if (vertical) retained.bottom = origin;
+    else retained.right = origin;
+    return WriteStrip(image, chunk, output, retained);
+}
+
+HRESULT ScrollTileStore::Prepend(const CpuImage& image, int sourceEnd, int replaceHead) {
+    if (!image.Valid() || bounds_.Empty() || replaceHead < 0 || sourceEnd <= 0) return E_INVALIDARG;
+    const bool vertical = direction_ == ScrollDirection::Vertical;
+    const int oldExtent = vertical ? bounds_.Height() : bounds_.Width();
+    if (replaceHead > oldExtent || sourceEnd > (vertical ? image.height : image.width) ||
+        (vertical ? image.width != bounds_.Width() : image.height != bounds_.Height())) return E_INVALIDARG;
+    const int end = (vertical ? bounds_.top : bounds_.left) + replaceHead;
+    const auto begin = static_cast<int64_t>(end) - sourceEnd;
+    if (begin < INT_MIN || (vertical ? bounds_.bottom : bounds_.right) - begin > INT_MAX) return E_INVALIDARG;
+    const RectPx chunk = vertical ? RectPx{0, 0, image.width, sourceEnd} : RectPx{0, 0, sourceEnd, image.height};
+    const auto output = vertical ? RectPx{0, static_cast<int>(begin), chunk.Width(), end}
+                                 : RectPx{static_cast<int>(begin), 0, end, chunk.Height()};
+    auto retained = bounds_;
+    if (vertical) retained.top = end;
+    else retained.left = end;
+    return WriteStrip(image, chunk, output, retained);
+}
+
+HRESULT ScrollTileStore::WriteStrip(const CpuImage& image, RectPx chunk, RectPx output, RectPx retained) {
+    const size_t row = static_cast<size_t>(chunk.Width()) * 4;
+    const auto writeSize = static_cast<uint64_t>(row) * chunk.Height();
+    if (writeSize > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) - bytes_) return E_INVALIDARG;
     if (!file_) {
         const auto directory = cacheDirectory_.empty() ? std::filesystem::temp_directory_path() : cacheDirectory_;
         auto file = AtomicFile::Create(directory / L"ScreenshotTool-scroll");
         if (const auto* failure = std::get_if<Failure>(&file)) return failure->code;
         file_.emplace(std::get<AtomicFile>(std::move(file)));
     }
-    const RectPx chunk = vertical ? RectPx{0, sourceStart, image.width, image.height}
-                                  : RectPx{sourceStart, 0, image.width, image.height};
-    const size_t row = static_cast<size_t>(chunk.Width()) * 4;
-    auto next = tiles_;
-    for (auto& tile : next) {
-        if (vertical) tile.output.bottom = std::min(tile.output.bottom, origin);
-        else tile.output.right = std::min(tile.output.right, origin);
+    std::vector<Tile> next;
+    next.reserve(tiles_.size() + 1);
+    for (const auto& tile : tiles_) {
+        const auto keep = Intersect(tile.output, retained);
+        if (keep.Empty()) continue;
+        next.push_back({keep, tile.offset + static_cast<uint64_t>(keep.top - tile.output.top) * tile.stride +
+                              static_cast<uint64_t>(keep.left - tile.output.left) * 4, tile.stride});
     }
-    std::erase_if(next, [](const Tile& tile) { return tile.output.Empty(); });
-    const auto output = vertical ? RectPx{0, origin, chunk.Width(), origin + chunk.Height()}
-                                 : RectPx{origin, 0, origin + chunk.Width(), chunk.Height()};
     next.push_back({output, bytes_, row});
     std::fstream writer(file_->TempPath(), std::ios::binary | std::ios::in | std::ios::out);
     writer.seekp(static_cast<std::streamoff>(bytes_));
@@ -42,8 +73,8 @@ HRESULT ScrollTileStore::Append(const CpuImage& image, int sourceStart, int repl
     writer.close();
     if (!writer) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
     tiles_ = std::move(next);
-    bytes_ += static_cast<uint64_t>(row) * chunk.Height();
-    bounds_ = vertical ? RectPx{0, 0, image.width, output.bottom} : RectPx{0, 0, output.right, image.height};
+    bytes_ += writeSize;
+    bounds_ = Unite(retained, output);
     return S_OK;
 }
 

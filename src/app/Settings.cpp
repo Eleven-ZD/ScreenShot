@@ -115,6 +115,8 @@ Settings LoadSettings(const std::filesystem::path& path) {
             settings.selectionMode = ReadChoice(json, L"selectionMode", settings.selectionMode, SelectionMode::MultiWindow);
             settings.quickSaveFormat = ReadChoice(json, L"quickSaveFormat", settings.quickSaveFormat, QuickSaveFormat::Jpeg);
             settings.recordingAudio = ReadChoice(json, L"recordingAudio", settings.recordingAudio, RecordingAudio::Both);
+            const auto fps = ReadChoice(json, L"recordingFps", settings.recordingFps, RecordingFrameRates.back());
+            if (std::ranges::find(RecordingFrameRates, fps) != RecordingFrameRates.end()) settings.recordingFps = fps;
             settings.captureDelay = ReadChoice(json, L"captureDelay", settings.captureDelay, CaptureDelay::Seconds10);
             settings.afterCapture = ReadChoice(json, L"afterCapture", settings.afterCapture, AfterCaptureMode::Pin);
             settings.snapToWindows = ReadFlag(json, L"snapToWindows", settings.snapToWindows);
@@ -160,6 +162,7 @@ HRESULT SaveSettings(const std::filesystem::path& path, const Settings& settings
         json.Insert(L"selectionMode", JsonValue::CreateNumberValue(static_cast<int>(settings.selectionMode)));
         json.Insert(L"quickSaveFormat", JsonValue::CreateNumberValue(static_cast<int>(settings.quickSaveFormat)));
         json.Insert(L"recordingAudio", JsonValue::CreateNumberValue(static_cast<int>(settings.recordingAudio)));
+        json.Insert(L"recordingFps", JsonValue::CreateNumberValue(settings.recordingFps));
         json.Insert(L"captureDelay", JsonValue::CreateNumberValue(static_cast<int>(settings.captureDelay)));
         json.Insert(L"afterCapture", JsonValue::CreateNumberValue(static_cast<int>(settings.afterCapture)));
         json.Insert(L"snapToWindows", JsonValue::CreateBooleanValue(settings.snapToWindows));

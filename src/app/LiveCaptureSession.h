@@ -36,6 +36,8 @@ public:
     ~LiveCaptureSession();
     HRESULT Start(uint64_t id, LiveMode mode, LiveCaptureRequest request, ScrollDirection direction,
                   RecordingOptions options, Completion completed);
+    bool ReadyToRecord() const noexcept;
+    void BeginRecording();
     void Finish();
     void Cancel() noexcept;
     void RequestCancel();
@@ -46,7 +48,8 @@ public:
 
 private:
     struct State;
-    void AutoToggle();
+    void StartCapture();
+    void AutoToggle(int direction);
     void StopAuto();
     void ScrollStatus(ScrollUpdate update, std::shared_ptr<const CpuImage> preview);
     HWND owner_;
@@ -59,7 +62,7 @@ private:
     HWND scrollWindow_{};
     bool ending_{};
     bool confirmingCancel_{};
-    bool auto_{};
+    int autoDirection_{};
     bool waiting_{};
     uint64_t sentAt_{};
     unsigned quiet_{};

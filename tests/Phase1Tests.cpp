@@ -62,6 +62,7 @@ void SettingsRoundTrip() {
     settings.selectionMode = SelectionMode::MultiWindow;
     settings.quickSaveFormat = QuickSaveFormat::Jpeg;
     settings.recordingAudio = RecordingAudio::Both;
+    settings.recordingFps = 48;
     settings.captureDelay = CaptureDelay::Seconds5;
     settings.afterCapture = AfterCaptureMode::ChooseAction;
     settings.snapToWindows = false;

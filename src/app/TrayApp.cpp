@@ -3,6 +3,7 @@
 #include "app/CaptureSession.h"
 #include "ui/ContextMenu.h"
 #include "ui/SettingsWindow.h"
+#include "ui/ToolbarIcons.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -168,7 +169,7 @@ bool TrayApp::Post(std::function<void()> action) {
 
 void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
     if (stopping_) return;
-    ContextMenuItem delay{0, L"延时区域截图"};
+    ContextMenuItem delay{0, L"延时区域截图", {}, true, false, ToolbarGlyph::Clock};
     delay.children = {{DelayCommand, L"立即"}, {DelayCommand + 1, L"3 秒"}, {DelayCommand + 2, L"5 秒"},
                       {DelayCommand + 3, L"10 秒"}};
     const auto currentPins = capture_ ? capture_->CurrentPins() : std::vector<CaptureSession::PinListing>{};
@@ -182,7 +183,7 @@ void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
         current.children.emplace_back(FirstPinItem + static_cast<UINT>(i), std::move(label));
     }
     if (current.children.empty()) current.children.emplace_back(0, L"暂无贴图", L"", false);
-    ContextMenuItem pinMenu{0, L"贴图 · " + std::to_wstring(pins) + L" 张"};
+    ContextMenuItem pinMenu{0, L"贴图 · " + std::to_wstring(pins) + L" 张", {}, true, false, ToolbarIcon(EditorAction::Pin)};
     pinMenu.children = {
         {PastePinCommand, L"粘贴为贴图"},
         {RestorePinCommand, L"恢复最近贴图", {}, capture_ && capture_->HasRestorablePin()},
@@ -193,11 +194,11 @@ void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
     };
     pinMenu.children.push_back(std::move(current));
     std::vector<ContextMenuItem> items{
-        {RegionCommand, L"区域截图", hotkeyId_ ? ShortcutLabel(settings_.captureHotkey) : L""},
-        {RegionCopyCommand, L"截图并复制"},
-        {WindowCommand, L"截取活动窗口"},
-        {DesktopCommand, L"截取所有显示器"},
-        {LastRegionCommand, L"重拍上次区域", {}, capture_ && capture_->HasLastRegion()},
+        {RegionCommand, L"区域截图", hotkeyId_ ? ShortcutLabel(settings_.captureHotkey) : L"", true, false, ToolbarGlyph::Square},
+        {RegionCopyCommand, L"截图并复制", {}, true, false, ToolbarGlyph::Copy},
+        {WindowCommand, L"截取活动窗口", {}, true, false, ToolbarGlyph::Layers},
+        {DesktopCommand, L"截取所有显示器", {}, true, false, ToolbarGlyph::Monitor},
+        {LastRegionCommand, L"重拍上次区域", {}, capture_ && capture_->HasLastRegion(), false, ToolbarIcon(EditorAction::Reselect)},
         std::move(delay),
         {},
         std::move(pinMenu)
@@ -207,7 +208,7 @@ void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
         items.emplace_back();
         if (capture_->IsStreaming()) {
             const bool canFinish = capture_->CanControlLive();
-            items.emplace_back(FinishLiveCommand, L"完成连续采集", L"", canFinish);
+            items.emplace_back(FinishLiveCommand, capture_->ReadyToRecord() ? L"开始录屏" : L"完成连续采集", L"", canFinish);
             items.emplace_back(CancelLiveCommand, L"取消采集并返回编辑", L"", canFinish);
         }
         if (capture_->HasLongCapture()) items.emplace_back(SaveLongCommand, L"保存超长截图");
@@ -219,12 +220,12 @@ void TrayApp::ShowMenu(PointPx anchor, bool keyboard) {
         items.push_back(std::move(saved));
     }
     items.emplace_back();
-    items.emplace_back(SettingsCommand, L"设置");
-    items.emplace_back(QuitCommand, L"退出");
+    items.emplace_back(SettingsCommand, L"设置", L"", true, false, ToolbarGlyph::Settings);
+    items.emplace_back(QuitCommand, L"退出", L"", true, false, ToolbarGlyph::Power);
 
     NOTIFYICONIDENTIFIER icon{sizeof(icon), window_, IconId, {}};
     RECT bounds{};
-    ContextMenuPlacement placement{TPM_BOTTOMALIGN | TPM_VERTICAL, std::nullopt};
+    ContextMenuPlacement placement{TPM_BOTTOMALIGN | TPM_VERTICAL, std::nullopt, true};
     if (SUCCEEDED(Shell_NotifyIconGetRect(&icon, &bounds))) {
         placement.exclude = RectPx{bounds.left, bounds.top, bounds.right, bounds.bottom};
         if (keyboard || !placement.exclude->Contains(anchor)) {

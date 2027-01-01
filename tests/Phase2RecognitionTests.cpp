@@ -3,6 +3,8 @@
 #include <ZXing/BitMatrix.h>
 #include <ZXing/MultiFormatWriter.h>
 
+#include <algorithm>
+
 using namespace screenshot;
 namespace phase2 {
 namespace {
@@ -14,7 +16,7 @@ void RecognitionCancelled() {
     Check(std::get<Failure>(result).code == E_ABORT, "cancelled work recognized data");
 }
 
-CpuImage MakeText() {
+CpuImage MakeText(std::wstring_view first, std::wstring_view second = {}) {
     constexpr int w=800, h=160;
     BITMAPINFO info{};
     info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth=w; info.bmiHeader.biHeight=-h;
@@ -29,8 +31,8 @@ CpuImage MakeText() {
                                 CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei");
     const auto oldFont=SelectObject(dc,font);
     SetBkColor(dc,RGB(255,255,255)); SetTextColor(dc,RGB(0,0,0));
-    const std::wstring words=L"HELLO SCREEN 123  中文截图";
-    TextOutW(dc,18,43,words.c_str(),static_cast<int>(words.size()));
+    TextOutW(dc, 18, second.empty() ? 43 : 12, first.data(), static_cast<int>(first.size()));
+    if (!second.empty()) TextOutW(dc, 18, 82, second.data(), static_cast<int>(second.size()));
     GdiFlush();
     auto image=CpuImage::Allocate(w,h);
     std::memcpy(image.bytes.data(),bytes,image.bytes.size());
@@ -41,7 +43,7 @@ CpuImage MakeText() {
 }
 
 void OcrFixture() {
-    auto result=Recognize({3,4,RecognitionKind::Text,MakeText()},{});
+    auto result=Recognize({3,4,RecognitionKind::Text,MakeText(L"HELLO SCREEN 123  中文截图")},{});
     if (const auto* error=std::get_if<Failure>(&result)) throw std::runtime_error(winrt::to_string(winrt::hstring(error->message)));
     const auto& recognized=std::get<RecognitionResult>(result);
     Check(recognized.text.find(L"HELLO")!=std::wstring::npos &&
@@ -49,6 +51,17 @@ void OcrFixture() {
     for (const auto& word : recognized.locations) {
         Check(!word.bounds.Empty() && Intersect(word.bounds,{0,0,800,160})==word.bounds,"OCR position moved outside crop");
     }
+}
+
+void OcrMultilineFixture() {
+    const auto result = Recognize({3, 5, RecognitionKind::Text, MakeText(L"HELLO SCREEN 123", L"SECOND LINE 456")}, {});
+    const auto* recognized = std::get_if<RecognitionResult>(&result);
+    Check(recognized != nullptr, "recognize a wide crop containing two lines");
+    const auto& words = recognized->locations;
+    const auto first = std::ranges::find(words, std::wstring_view{L"HELLO"}, &RecognizedWord::text);
+    const auto second = std::ranges::find(words, std::wstring_view{L"SECOND"}, &RecognizedWord::text);
+    Check(first != words.end() && second != words.end() && first->line < second->line,
+          "wide OCR crop should preserve both lines in order");
 }
 
 void OcrMissingData() {
@@ -74,6 +87,7 @@ void QrRoundTrip() {
 }
 void AddRecognitionTests(std::vector<Test>& out) {
     out.push_back({"RecognitionCancelled",RecognitionCancelled});
-    out.insert(out.end(),{{"OcrFixture",OcrFixture},{"OcrMissingData",OcrMissingData},{"QrRoundTrip",QrRoundTrip}});
+    out.insert(out.end(),{{"OcrFixture",OcrFixture},{"OcrMultilineFixture",OcrMultilineFixture},
+                         {"OcrMissingData",OcrMissingData},{"QrRoundTrip",QrRoundTrip}});
 }
 }

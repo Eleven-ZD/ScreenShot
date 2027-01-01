@@ -105,9 +105,9 @@ if(BUILD_TESTING)
         SelectionMaskUnion SelectionDraftUndo RepeatRegionAndKeyboardNudge AnnotationEditsPreserveHistory SelectionPathEvenOdd MaskRebase ElementHitStale
         PinClipboardTypes PinQuarterTurn PinRestoreOrder PinHistoryBudget
         RecognitionCancelled LiveRegionValidation LiveQueueBackpressure LiveTerminalOnce LiveModeCancelRestoresDocument
-        ScrollVerticalOverlap ScrollHorizontalOverlap ScrollRepeatedPattern ScrollFixedHeader ScrollPartialFailure LongPngRowExport
+        ScrollVerticalOverlap ScrollHorizontalOverlap ScrollBidirectional ScrollRepeatedPattern ScrollFixedHeader ScrollPartialFailure LongPngRowExport
         RecordingClockMonotonic RecordingAudioGap VideoEvenDimensions RecorderStopFinalize Mp4SyntheticRoundTrip
-        OcrFixture OcrMissingData QrRoundTrip AnimationRoundTrip VideoExportCancellation
+        OcrFixture OcrMultilineFixture OcrMissingData QrRoundTrip AnimationRoundTrip VideoExportCancellation
     )
     foreach(test_name IN LISTS phase2_tests)
         add_test(NAME ${test_name} COMMAND Phase2Tests ${test_name})

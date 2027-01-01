@@ -30,6 +30,7 @@ constexpr UINT ArrowButton = 412;
 constexpr UINT CustomColorButton = 413;
 constexpr UINT FirstPattern = 430;
 constexpr UINT FirstArrow = 440;
+constexpr UINT RectangleChoice = 450, EllipseChoice = 451;
 constexpr UINT FirstCaptureOption = 500;
 constexpr UINT RadiusOption = FirstCaptureOption;
 constexpr UINT AspectOption = FirstCaptureOption + 1;
@@ -44,13 +45,19 @@ constexpr UINT RememberAppearance = 525;
 constexpr UINT FirstBorderColor = 526;
 constexpr UINT DeferredToolbarMenu = WM_APP + 12;
 constexpr int ColorCellDip = 25;
-constexpr int SizeCellDip = 89;
+constexpr int ShapeCellDip = 38;
+constexpr int SizeCellDip = 65;
 constexpr int PreviewCellDip = 65;
 constexpr int MosaicSliderDip = 120;
 constexpr unsigned MosaicMinimum = 4;
 constexpr unsigned MosaicMaximum = 48;
 constexpr std::array PatternNames{L"实线", L"虚线", L"点线"};
 constexpr std::array ArrowNames{L"单向箭头", L"反向箭头", L"双向箭头"};
+static_assert(PatternNames.size() == ArrowNames.size());
+
+bool IsParameterDropdown(UINT control) noexcept {
+    return control == StrokeButton || control == ArrowButton;
+}
 
 constexpr struct {
     const wchar_t* label;
@@ -102,11 +109,16 @@ bool HasStroke(EditorAction action) noexcept {
            action == EditorAction::Pen || action == EditorAction::Arrow;
 }
 
+bool IsShape(EditorAction action) noexcept {
+    return action == EditorAction::Rectangle || action == EditorAction::Ellipse;
+}
+
 int ParameterWidth(EditorAction action) noexcept {
     if (!HasParameters(action)) return 0;
     if (action == EditorAction::Mosaic) return SizeCellDip + MosaicSliderDip;
     return SizeCellDip + ColorCellDip * (static_cast<int>(std::size(Colors)) + 1) +
-        (static_cast<int>(HasStroke(action)) + (action == EditorAction::Arrow)) * PreviewCellDip;
+        (static_cast<int>(HasStroke(action)) + (action == EditorAction::Arrow)) * PreviewCellDip +
+        (IsShape(action) ? 2 * ShapeCellDip : 0);
 }
 
 /// Match menu command IDs to the current checked choice.
@@ -124,9 +136,28 @@ std::vector<ContextMenuItem> StrokeMenu(StrokePattern selected) {
     return items;
 }
 
+std::vector<ContextMenuItem> ArrowMenu(ArrowEnds selected) {
+    auto items = StyleMenu(FirstArrow, ArrowNames, static_cast<size_t>(selected));
+    for (size_t i = 0; i < items.size(); ++i) items[i].sampleIcon = ArrowIcon(static_cast<ArrowEnds>(i));
+    return items;
+}
+
+std::vector<ContextMenuItem> ShapeMenu(EditorAction selected) {
+    std::vector<ContextMenuItem> items{
+        {RectangleChoice, L"矩形", {}, true, selected == EditorAction::Rectangle},
+        {EllipseChoice, L"椭圆", {}, true, selected == EditorAction::Ellipse}};
+    items[0].sampleIcon = ToolbarGlyph::Square;
+    items[1].sampleIcon = ToolbarGlyph::Circle;
+    return items;
+}
+
 int DisplaySize(EditorAction action, AnnotationParameters options) {
     if (action == EditorAction::Mosaic) return static_cast<int>(options.mosaicBlock);
     return static_cast<int>(std::lround(options.width * SizesFor(action).scale));
+}
+
+std::wstring PixelValue(int size) {
+    return std::to_wstring(size) + L" px";
 }
 
 AnnotationParameters WithDisplaySize(EditorAction action, AnnotationParameters options, int size) {
@@ -160,8 +191,7 @@ struct Button {
 };
 
 constexpr Button Buttons[] = {
-    {{EditorAction::Rectangle, ButtonSize, 0, 75}, L"矩形", L"R"},
-    {{EditorAction::Ellipse, ButtonSize, 0, 46}, L"椭圆", L"E"},
+    {{EditorAction::Rectangle, ButtonSize, 0, 75}, L"形状"},
     {{EditorAction::Arrow, ButtonSize, 0, 74}, L"箭头", L"Shift+A"},
     {{EditorAction::Number, ButtonSize, 0, 44}, L"序号", L"N"},
     {{EditorAction::Pen, ButtonSize, 0, 73}, L"画笔", L"P"},
@@ -175,7 +205,7 @@ constexpr Button Buttons[] = {
     {{EditorAction::Record, ButtonSize, 2, 40}, L"开始录屏（默认音源）"},
     {{EditorAction::RecognizeCopy, ButtonSize, 2, 0}, L"识别并复制", L"Ctrl+Shift+T"},
     {{EditorAction::ScanCode, ButtonSize, 2, 0}, L"扫码"},
-    {{EditorAction::RecordWithAudio, ButtonSize, 2, 0}, L"选择音源并录屏…"},
+    {{EditorAction::RecordWithAudio, ButtonSize, 2, 0}, L"录屏选项…"},
     {{EditorAction::Close, ButtonSize, 3, 51}, L"关闭截图"},
     {{EditorAction::Pin, ButtonSize, 3, 78}, L"贴图", L"Ctrl+T"},
     {{EditorAction::Save, ButtonSize, 3, 85}, L"保存", L"Ctrl+S"},
@@ -223,6 +253,7 @@ const auto& ButtonHints() {
 
 /// Find metadata for a layout action.
 UINT ButtonId(EditorAction action) {
+    if (action == EditorAction::Ellipse) action = EditorAction::Rectangle;
     const auto item = std::ranges::find_if(Buttons, [=](const Button& button) { return button.spec.action == action; });
     return item == std::end(Buttons) ? 0 : FirstButton + static_cast<UINT>(item - std::begin(Buttons));
 }
@@ -302,7 +333,7 @@ struct AnnotationToolbar::PaintState {
         if (fontDpi == dpi) return;
         if (iconFont) DeleteObject(iconFont);
         if (labelFont) DeleteObject(labelFont);
-        iconFont = CreateToolbarIconFont(ToPixels(20, dpi));
+        iconFont = CreateToolbarIconFont(ToPixels(ToolbarIconDip, dpi));
         labelFont = CreateFontW(-ToPixels(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, CaptureFont);
         fontDpi = dpi;
@@ -337,6 +368,7 @@ void AnnotationToolbar::Show(RectPx selection, bool editingPin, bool keepEditing
         if (parametersDirty_) LayoutParameters(layout_.parameters);
         return;
     }
+    if (IsParameterDropdown(adjustment_)) CloseAdjustment();
     const std::span<const Button> allButtons{Buttons};
     const auto buttons = readingText ? allButtons.last(RecognitionButtonCount)
                                     : allButtons.first(allButtons.size() - RecognitionButtonCount);
@@ -426,6 +458,7 @@ void AnnotationToolbar::Show(RectPx selection, bool editingPin, bool keepEditing
 
 void AnnotationToolbar::FollowSelection(RectPx selection) {
     if (!window_ || selection.Empty() || selection == selectionScreen_) return;
+    if (IsParameterDropdown(adjustment_)) CloseAdjustment();
     const RECT bounds{selection.left, selection.top, selection.right, selection.bottom};
     const auto monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
     if (monitor != monitor_ || !IsWindowVisible(window_)) {
@@ -453,18 +486,18 @@ RectPx AnnotationToolbar::ApplyToolbarOffset(RectPx automatic, RectPx work) cons
 }
 
 /// Move the toolbar as a group and notify the overlay of its new avoidance bounds.
-void AnnotationToolbar::MoveToolbar(RectPx target) {
+void AnnotationToolbar::MoveToolbar(RectPx target, bool notify) {
     const auto current = ScreenBounds();
     if (!current || target.Empty() || target == *current) return;
     if (!SetWindowPos(window_, nullptr, target.left, target.top, 0, 0,
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return;
     layout_.window = target;
-    if (moved_) moved_();
+    if (notify && moved_) moved_();
 }
 
 void AnnotationToolbar::SetParameters(EditorAction tool, AnnotationParameters parameters) {
     if (parameterTool_ == tool && parameters_ == parameters) return;
-    if (parameterTool_ != tool && adjustment_ == SizeButton) CloseAdjustment();
+    if (parameterTool_ != tool && (adjustment_ == SizeButton || IsParameterDropdown(adjustment_))) CloseAdjustment();
     parameterTool_ = tool;
     parameters_ = parameters;
     parametersDirty_ = true;
@@ -481,13 +514,14 @@ std::optional<AnnotationParameters> AnnotationToolbar::SizeAfterSteps(int steps)
 
 std::wstring AnnotationToolbar::SizeLabel(AnnotationParameters parameters) const {
     return std::wstring(SizesFor(parameterTool_).label) + L" " +
-        std::to_wstring(DisplaySize(parameterTool_, parameters)) + L" px";
+        PixelValue(DisplaySize(parameterTool_, parameters));
 }
 
 void AnnotationToolbar::SetActive(EditorAction action) {
     if (active_ == action) return;
     const auto previous = active_;
     active_ = action;
+    if (IsShape(action)) shape_ = action;
     if (!window_) return;
     for (const auto id : {ButtonId(previous), ButtonId(action), MoreButton}) {
         if (!id) continue;
@@ -643,6 +677,7 @@ void AnnotationToolbar::DrawButton(const DRAWITEMSTRUCT& item) {
         return;
     }
     if (item.CtlID == SizeButton || item.CtlID == StrokeButton || item.CtlID == ArrowButton ||
+        item.CtlID == RectangleChoice || item.CtlID == EllipseChoice ||
         item.CtlID == CustomColorButton || (item.CtlID >= FirstColor && item.CtlID < FirstColor + std::size(Colors))) {
         DrawParameter(item);
         return;
@@ -652,8 +687,10 @@ void AnnotationToolbar::DrawButton(const DRAWITEMSTRUCT& item) {
     const Button* info = menu ? nullptr : &Buttons[item.CtlID - FirstButton];
     const bool primary = info && info->spec.action == EditorAction::CopyRecognizedText;
     const bool imageCopy = info && info->spec.action == EditorAction::Copy;
-    const bool active = menu ? std::ranges::find(layout_.overflow, active_) != layout_.overflow.end()
-                             : info->spec.action == active_;
+    const auto layoutAction = active_ == EditorAction::Ellipse ? EditorAction::Rectangle : active_;
+    const bool shape = info && info->spec.action == EditorAction::Rectangle;
+    const bool active = menu ? std::ranges::find(layout_.overflow, layoutAction) != layout_.overflow.end()
+                             : info->spec.action == layoutAction;
     const bool enabled = !(item.itemState & ODS_DISABLED);
     const bool pressed = enabled && (item.itemState & ODS_SELECTED);
     const bool hover = enabled && hovered_ == item.hwndItem;
@@ -674,7 +711,7 @@ void AnnotationToolbar::DrawButton(const DRAWITEMSTRUCT& item) {
         iconBounds.right - iconBounds.left >= ToPixels(60, dpi_);
     if (showLabel) iconBounds.right = iconBounds.left + ToPixels(34, dpi_);
     const bool drewIcon = DrawToolbarGlyph(dc, paint.iconFont,
-        menu ? ToolbarGlyph::More : ToolbarIcon(info->spec.action), iconBounds);
+        menu ? ToolbarGlyph::More : shape ? ToolbarGlyph::Shapes : ToolbarIcon(info->spec.action), iconBounds);
     if (showLabel || !drewIcon) {
         SelectObject(dc, paint.labelFont ? paint.labelFont : GetStockObject(DEFAULT_GUI_FONT));
         const wchar_t* title = menu ? L"⋯"
@@ -748,6 +785,12 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
         const auto& item = Buttons[id - FirstButton];
         if (previousGroup >= 0 && previousGroup != item.spec.group) items.emplace_back();
         previousGroup = item.spec.group;
+        if (action == EditorAction::Rectangle) {
+            ContextMenuItem shapes{0, L"形状", {}, true, false, ToolbarGlyph::Shapes};
+            shapes.children = ShapeMenu(active_);
+            items.push_back(std::move(shapes));
+            continue;
+        }
         const auto title = editingPin_ && action == EditorAction::Pin ? L"应用到贴图"
             : action == EditorAction::Copy ? keepEditing_ ? L"复制并继续编辑" : L"复制并结束截图"
             : item.title;
@@ -760,8 +803,10 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
         if (parameterTool_ != EditorAction::Mosaic) {
             ContextMenuItem colors{0, L"颜色"};
             for (size_t i = 0; i < std::size(Colors); ++i) {
-                colors.children.emplace_back(FirstColor + static_cast<UINT>(i), Colors[i].label,
-                                             L"", true, parameters_.color == Colors[i].color);
+                const auto& [color, label] = Colors[i];
+                auto& choice = colors.children.emplace_back(FirstColor + static_cast<UINT>(i), label,
+                                                            L"", true, parameters_.color == color);
+                choice.colorSample = RGB(color.red, color.green, color.blue);
             }
             colors.children.emplace_back(CustomColorButton, L"自定义颜色…");
             settings.children.push_back(std::move(colors));
@@ -773,8 +818,13 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
         }
         if (parameterTool_ == EditorAction::Arrow) {
             ContextMenuItem arrows{0, L"箭头方向"};
-            arrows.children = StyleMenu(FirstArrow, ArrowNames, static_cast<size_t>(parameters_.arrowEnds));
+            arrows.children = ArrowMenu(parameters_.arrowEnds);
             settings.children.push_back(std::move(arrows));
+        }
+        if (IsShape(parameterTool_) && std::ranges::find(layout_.overflow, EditorAction::Rectangle) == layout_.overflow.end()) {
+            ContextMenuItem shapes{0, L"形状"};
+            shapes.children = ShapeMenu(parameterTool_);
+            settings.children.push_back(std::move(shapes));
         }
         settings.children.emplace_back(SizeButton, std::wstring(SizesFor(parameterTool_).label) + L"…");
         if (!items.empty()) items.emplace_back();
@@ -796,6 +846,8 @@ void AnnotationToolbar::OpenMenu(std::optional<PointPx> anchor) {
     *tracking = false;
     if (id == CustomColorButton || id == SizeButton) {
         if (IsWindow(toolbarWindow)) PostMessageW(toolbarWindow, DeferredToolbarMenu, id, 0);
+    } else if (id == RectangleChoice || id == EllipseChoice) {
+        action(id == RectangleChoice ? EditorAction::Rectangle : EditorAction::Ellipse);
     } else if (const auto value = ChooseParameter(active, parameters, id)) changed(active, *value, false);
     else if (id >= FirstButton && id < FirstButton + std::size(Buttons)) action(Buttons[id - FirstButton].spec.action);
 }
@@ -824,7 +876,7 @@ void AnnotationToolbar::LayoutParameters(RectPx band) {
         for (size_t i = 0; i < std::size(Colors); ++i) hide(FirstColor + static_cast<UINT>(i));
     };
     if (band.Empty()) {
-        for (const auto id : {ArrowButton, StrokeButton, SizeButton}) hide(id);
+        for (const auto id : {ArrowButton, StrokeButton, SizeButton, RectangleChoice, EllipseChoice}) hide(id);
         hideColors();
         return;
     }
@@ -833,8 +885,15 @@ void AnnotationToolbar::LayoutParameters(RectPx band) {
     if (HasStroke(parameterTool_)) place(StrokeButton, L"线型", L"实线、虚线或点线", PreviewCellDip);
     else hide(StrokeButton);
 
-    const auto label = SizeLabel(parameters_);
-    place(SizeButton, label.c_str(), L"选择大小 · 选区内滚轮或 [ / ] 调整", SizeCellDip);
+    const auto size = PixelValue(DisplaySize(parameterTool_, parameters_));
+    place(SizeButton, size.c_str(), L"选择大小 · 选区内滚轮或 [ / ] 调整", SizeCellDip);
+    if (IsShape(parameterTool_)) {
+        place(RectangleChoice, L"矩形", L"矩形", ShapeCellDip);
+        place(EllipseChoice, L"椭圆", L"椭圆", ShapeCellDip);
+    } else {
+        hide(RectangleChoice);
+        hide(EllipseChoice);
+    }
     if (parameterTool_ == EditorAction::Mosaic) {
         hideColors();
         mosaicSlider_ = {left(), band.top, band.right, band.bottom};
@@ -859,6 +918,19 @@ void AnnotationToolbar::DrawParameter(const DRAWITEMSTRUCT& item) {
     const bool isSize = item.CtlID == SizeButton;
     const bool isPreview = item.CtlID == StrokeButton || item.CtlID == ArrowButton;
     FillColor(dc, bounds, Panel);
+    if (item.CtlID == RectangleChoice || item.CtlID == EllipseChoice) {
+        const auto shape = item.CtlID == RectangleChoice ? EditorAction::Rectangle : EditorAction::Ellipse;
+        const bool selected = parameterTool_ == shape;
+        const unsigned fill = selected ? (pressed ? AccentPressed : Accent) : pressed ? Pressed : hover ? Hover : Panel;
+        InflateRect(&bounds, -ToPixels(2, dpi_), -ToPixels(1, dpi_));
+        if (fill != Panel) FillRoundedColor(dc, bounds, fill, ToPixels(10, dpi_));
+        paint_->PrepareFonts(dpi_);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GdiColor(selected ? Shade : Text));
+        DrawToolbarGlyph(dc, paint_->iconFont, shape == EditorAction::Ellipse ? ToolbarGlyph::Circle : ToolbarGlyph::Square, bounds);
+        RestoreDC(dc, saved);
+        return;
+    }
     paint_->PrepareFonts(dpi_);
     SetBkMode(dc, TRANSPARENT);
     if (isSize || isPreview) {
@@ -871,11 +943,7 @@ void AnnotationToolbar::DrawParameter(const DRAWITEMSTRUCT& item) {
         auto textRect = bounds;
         textRect.right -= ToPixels(18, dpi_);
         if (item.CtlID == ArrowButton) {
-            const auto glyph = parameters_.arrowEnds == ArrowEnds::Both ? ToolbarGlyph::ArrowBoth
-                : parameters_.arrowEnds == ArrowEnds::Start ? ToolbarGlyph::ArrowLeft : ToolbarGlyph::ArrowRight;
-            if (!DrawToolbarGlyph(dc, paint_->iconFont, glyph, textRect)) {
-                DrawTextW(dc, L"箭头", -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            }
+            DrawToolbarGlyph(dc, paint_->iconFont, ArrowIcon(parameters_.arrowEnds), textRect);
         } else if (item.CtlID == StrokeButton) {
             RECT sample{bounds.left + ToPixels(8, dpi_), bounds.top, textRect.right - ToPixels(5, dpi_), bounds.bottom};
             DrawStrokeSample(dc, sample, parameters_.stroke, GdiColor(Text), dpi_);
@@ -926,8 +994,8 @@ void AnnotationToolbar::UpdateMosaic(PointPx point, bool preview) {
     const int offset = std::clamp(point.x, left, right) - left;
     parameters_.mosaicBlock = MosaicMinimum + static_cast<unsigned>(
         MulDiv(offset, static_cast<int>(MosaicMaximum - MosaicMinimum), right - left));
-    const auto label = L"块大小 " + std::to_wstring(parameters_.mosaicBlock) + L" px";
-    SetDlgItemTextW(window_, SizeButton, label.c_str());
+    const auto size = PixelValue(static_cast<int>(parameters_.mosaicBlock));
+    SetDlgItemTextW(window_, SizeButton, size.c_str());
     const RECT rect{mosaicSlider_.left, mosaicSlider_.top, mosaicSlider_.right, mosaicSlider_.bottom};
     InvalidateRect(window_, &rect, FALSE);
     parameterChanged_(EditorAction::Mosaic, parameters_, preview);
@@ -936,6 +1004,10 @@ void AnnotationToolbar::UpdateMosaic(PointPx point, bool preview) {
 /// Open parameter popups on the overlay thread after the activating click has completed.
 void AnnotationToolbar::OpenParameterMenu(UINT control) {
     if (MenuOpen() || !HasParameters(parameterTool_)) return;
+    if (IsParameterDropdown(control)) {
+        OpenParameterDropdown(control);
+        return;
+    }
     if (control == SizeButton) {
         const auto toolbar = ScreenBounds();
         auto button = GetDlgItem(window_, SizeButton);
@@ -970,17 +1042,62 @@ void AnnotationToolbar::OpenParameterMenu(UINT control) {
         }
         return;
     }
-    RECT bounds{};
+}
+
+void AnnotationToolbar::OpenParameterDropdown(UINT control) {
+    const bool toggle = adjustment_ == control && adjustmentWindow_;
+    CloseAdjustment();
+    if (toggle) {
+        if (moved_) moved_();
+        return;
+    }
     const auto button = GetDlgItem(window_, control);
     const auto toolbar = ScreenBounds();
-    if (!toolbar || !button || !IsWindowVisible(button) || !GetWindowRect(button, &bounds)) return;
-    const auto items = control == StrokeButton ? StrokeMenu(parameters.stroke)
-        : StyleMenu(FirstArrow, ArrowNames, static_cast<size_t>(parameters.arrowEnds));
-    *tracking = true;
+    auto anchor = VisibleBounds(button);
+    if (!toolbar || !anchor || anchor->Empty()) return;
+
+    const bool stroke = control == StrokeButton;
+    const auto& names = stroke ? PatternNames : ArrowNames;
+    const int rows = static_cast<int>(names.size());
+    const int available = workArea_.Height() - (anchor->bottom - toolbar->top);
+    const int rowHeight = std::min(ToPixels(31, dpi_), (available - 2) / rows);
+    if (rowHeight < 1) return;
+    const int height = rowHeight * rows + 2;
+    const int shift = std::max(0, anchor->bottom + height - workArea_.bottom);
+    if (shift > 0) {
+        toolbarBeforeDropdown_ = *toolbar;
+        MoveToolbar(Offset(*toolbar, 0, -shift), false);
+        anchor = VisibleBounds(button);
+        if (!anchor || anchor->bottom + height > workArea_.bottom) {
+            MoveToolbar(std::exchange(toolbarBeforeDropdown_, {}), false);
+            return;
+        }
+    }
+
+    const int width = anchor->Width();
+    adjustmentWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, ToolbarClass,
+        stroke ? L"线型选项" : L"箭头方向选项", WS_POPUP | WS_CLIPCHILDREN,
+        anchor->left, anchor->bottom, width, height, owner_, nullptr, instance_, this);
+    if (!adjustmentWindow_) {
+        MoveToolbar(std::exchange(toolbarBeforeDropdown_, {}), false);
+        return;
+    }
+    const int diameter = ToPixels(10, dpi_);
+    const auto clip = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
+    if (clip && !SetWindowRgn(adjustmentWindow_, clip, FALSE)) DeleteObject(clip);
+    adjustment_ = control;
+    const UINT first = stroke ? FirstPattern : FirstArrow;
+    dropdownChoice_ = first + (stroke ? static_cast<UINT>(parameters_.stroke) : static_cast<UINT>(parameters_.arrowEnds));
+    for (int i = 0; i < rows; ++i) {
+        if (!PlaceButton(adjustmentWindow_, first + static_cast<UINT>(i), names[i], names[i],
+                         {1, 1 + i * rowHeight, width - 1, 1 + (i + 1) * rowHeight})) {
+            CloseAdjustment();
+            return;
+        }
+    }
     if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
-    const auto command = ShowToolbarMenu(owner, *toolbar, bounds.left, TPM_LEFTALIGN, dpi_, items);
-    *tracking = false;
-    if (const auto value = ChooseParameter(active, parameters, command)) changed(active, *value, false);
+    ShowWindow(adjustmentWindow_, SW_SHOWNOACTIVATE);
+    if (moved_) moved_();
 }
 
 std::optional<RectPx> AnnotationToolbar::AdjustmentBounds() const noexcept {
@@ -1086,18 +1203,36 @@ void AnnotationToolbar::CloseAdjustment() {
         if (const auto button = GetDlgItem(optionsWindow_, adjustment_)) InvalidateRect(button, nullptr, FALSE);
     }
     adjustment_ = 0;
+    dropdownChoice_ = 0;
+    if (!toolbarBeforeDropdown_.Empty()) MoveToolbar(std::exchange(toolbarBeforeDropdown_, {}), false);
 }
 
 bool AnnotationToolbar::AdjustmentKey(UINT key) {
     if (!adjustmentWindow_) return false;
     if (key == VK_ESCAPE) CloseAdjustment();
-    else if (key == VK_LEFT || key == VK_DOWN) AdjustmentCommand(AdjustmentDecrease);
+    else if (IsParameterDropdown(adjustment_)) {
+        const UINT first = adjustment_ == StrokeButton ? FirstPattern : FirstArrow;
+        const UINT count = static_cast<UINT>(PatternNames.size());
+        if (key == VK_RETURN) AdjustmentCommand(dropdownChoice_);
+        else if (key == VK_UP || key == VK_DOWN) {
+            dropdownChoice_ = first + (dropdownChoice_ - first + (key == VK_UP ? count - 1 : 1)) % count;
+            hovered_ = nullptr;
+            RedrawWindow(adjustmentWindow_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        } else return false;
+    } else if (key == VK_LEFT || key == VK_DOWN) AdjustmentCommand(AdjustmentDecrease);
     else if (key == VK_RIGHT || key == VK_UP) AdjustmentCommand(AdjustmentIncrease);
     else return false;
     return true;
 }
 
 void AnnotationToolbar::AdjustmentCommand(UINT command) {
+    if (IsParameterDropdown(adjustment_)) {
+        const auto active = parameterTool_;
+        const auto selected = ChooseParameter(active, parameters_, command);
+        CloseAdjustment();
+        if (selected) parameterChanged_(active, *selected, false);
+        return;
+    }
     if (command == ShadowTab || command == BorderTab) {
         SetAdjustment(command == ShadowTab ? ShadowOption : BorderOption);
     } else if (command == RememberAppearance) {
@@ -1125,8 +1260,8 @@ void AnnotationToolbar::ApplyAdjustment(bool preview) {
     InvalidateRect(adjustmentWindow_, &number, FALSE);
     if (adjustment_ == SizeButton) {
         const auto updated = WithDisplaySize(parameterTool_, parameters_, value);
-        const auto label = SizeLabel(updated);
-        SetDlgItemTextW(window_, SizeButton, label.c_str());
+        const auto size = PixelValue(value);
+        SetDlgItemTextW(window_, SizeButton, size.c_str());
         if (const auto button = GetDlgItem(window_, SizeButton)) InvalidateRect(button, nullptr, FALSE);
         parameterChanged_(parameterTool_, updated, preview);
     } else {
@@ -1137,6 +1272,10 @@ void AnnotationToolbar::ApplyAdjustment(bool preview) {
 }
 
 void AnnotationToolbar::DrawAdjustmentButton(const DRAWITEMSTRUCT& item) {
+    if (IsParameterDropdown(adjustment_)) {
+        DrawParameterChoice(item);
+        return;
+    }
     const auto dc = item.hDC;
     const int saved = SaveDC(dc);
     if (!saved) return;
@@ -1171,6 +1310,36 @@ void AnnotationToolbar::DrawAdjustmentButton(const DRAWITEMSTRUCT& item) {
     RestoreDC(dc, saved);
 }
 
+void AnnotationToolbar::DrawParameterChoice(const DRAWITEMSTRUCT& item) {
+    const HDC dc = item.hDC;
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    const bool stroke = adjustment_ == StrokeButton;
+    const UINT first = stroke ? FirstPattern : FirstArrow;
+    const UINT index = item.CtlID - first;
+    const bool checked = index == (stroke ? static_cast<UINT>(parameters_.stroke) : static_cast<UINT>(parameters_.arrowEnds));
+    const bool highlighted = hovered_ == item.hwndItem || (!hovered_ && dropdownChoice_ == item.CtlID);
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const auto bounds = item.rcItem;
+    FillColor(dc, bounds, Panel);
+    if (pressed || checked || highlighted) {
+        auto highlight = bounds;
+        InflateRect(&highlight, -1, -1);
+        FillRoundedColor(dc, highlight, pressed ? Pressed : checked ? Active : Hover, ToPixels(8, dpi_));
+    }
+    paint_->PrepareFonts(dpi_);
+    SetBkMode(dc, TRANSPARENT);
+    const int inset = ToPixels(10, dpi_);
+    const RECT sample{bounds.left + inset, bounds.top, bounds.right - inset, bounds.bottom};
+    if (stroke) {
+        DrawStrokeSample(dc, sample, static_cast<StrokePattern>(index), GdiColor(AccentHover), dpi_);
+    } else {
+        SetTextColor(dc, GdiColor(checked ? AccentHover : Text));
+        DrawToolbarGlyph(dc, paint_->iconFont, ArrowIcon(static_cast<ArrowEnds>(index)), sample);
+    }
+    RestoreDC(dc, saved);
+}
+
 void AnnotationToolbar::DrawAdjustmentLabels(HDC dc, RECT rect) {
     const auto px = [this](int dip) { return ToPixels(dip, dpi_); };
     const auto x = [width = rect.right](int dip) { return MulDiv(dip, width, 294); };
@@ -1178,7 +1347,7 @@ void AnnotationToolbar::DrawAdjustmentLabels(HDC dc, RECT rect) {
     const int row = effects ? 42 : 8;
     const auto range = AdjustmentValues();
     const auto pos = SendDlgItemMessageW(adjustmentWindow_, AdjustmentSlider, TBM_GETPOS, 0, 0);
-    const auto number = std::to_wstring(range.minimum + static_cast<int>(pos) * range.step) + L" px";
+    const auto number = PixelValue(range.minimum + static_cast<int>(pos) * range.step);
     RECT label{x(11), px(row), x(57), px(row + 30)};
     RECT value{x(209), px(row), x(251), px(row + 30)};
     paint_->PrepareFonts(dpi_);
@@ -1228,7 +1397,7 @@ void AnnotationToolbar::DrawBackground(HWND window) {
     RoundRect(dc, 0, 0, rect.right, rect.bottom, diameter, diameter);
     SelectObject(dc, brush);
     SelectObject(dc, pen);
-    if (window == adjustmentWindow_) DrawAdjustmentLabels(dc, rect);
+    if (window == adjustmentWindow_ && !IsParameterDropdown(adjustment_)) DrawAdjustmentLabels(dc, rect);
     if (window == optionsWindow_) {
         const int edge = rect.right - ToPixels(4, dpi_) - static_cast<int>(std::size(CaptureOptions)) * ToPixels(28, dpi_);
         const int inset = ToPixels(9, dpi_);
@@ -1488,14 +1657,18 @@ LRESULT CALLBACK AnnotationToolbar::WindowProc(HWND window, UINT message, WPARAM
             self->menuAnchor_.reset();
             PostMessageW(self->window_, DeferredToolbarMenu, id, 0);
         }
-        else if (id >= FirstColor && id < FirstColor + std::size(Colors)) {
+        else if (id == RectangleChoice || id == EllipseChoice) {
+            self->CloseAdjustment();
+            self->action_(id == RectangleChoice ? EditorAction::Rectangle : EditorAction::Ellipse);
+        } else if (id >= FirstColor && id < FirstColor + std::size(Colors)) {
             self->CloseAdjustment();
             if (const auto value = ChooseParameter(self->parameterTool_, self->parameters_, id)) {
                 self->parameterChanged_(self->parameterTool_, *value, false);
             }
         } else if (id >= FirstButton && id < FirstButton + std::size(Buttons)) {
             self->CloseAdjustment();
-            self->action_(Buttons[id - FirstButton].spec.action);
+            const auto action = Buttons[id - FirstButton].spec.action;
+            self->action_(action == EditorAction::Rectangle ? self->shape_ : action);
         }
         return 0;
     }

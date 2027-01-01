@@ -9,16 +9,17 @@ using namespace screenshot;
 namespace phase2 {
 namespace {
 
-CpuImage Page(ScrollDirection direction, int offset, int header = 0, int footer = 0, bool repeated = false) {
+CpuImage Page(ScrollDirection direction, int offset, int header = 0, int footer = 0, bool repeated = false,
+              int viewportExtent = 40) {
     const bool vertical = direction == ScrollDirection::Vertical;
-    auto image = CpuImage::Allocate(vertical ? 24 : 40, vertical ? 40 : 24);
+    auto image = CpuImage::Allocate(vertical ? 24 : viewportExtent, vertical ? viewportExtent : 24);
     for (int y = 0; y < image.height; ++y) {
         for (int x = 0; x < image.width; ++x) {
             const int along = vertical ? y : x;
             const int across = vertical ? x : y;
             const unsigned line = along + offset;
             const auto value = static_cast<uint8_t>(along < header ? 4 :
-                along >= 40 - footer ? 248 :
+                along >= viewportExtent - footer ? 248 :
                 repeated ? 45 + (line % 4) * 50 :
                 ((line * 1234567u + static_cast<unsigned>(across) * 521u) ^
                  (line * 26709u * (across + 9))) % 201 + 24);
@@ -42,6 +43,25 @@ void ScrollHorizontalOverlap() {
     const auto next = capture.Push(Page(ScrollDirection::Horizontal, 8));
     Check(SUCCEEDED(next.status) && next.kind == StitchKind::Appended && next.bounds.Width() == 48,
           "horizontal overlap should add eight columns");
+}
+
+void ScrollBidirectional() {
+    for (const auto direction : {ScrollDirection::Vertical, ScrollDirection::Horizontal}) {
+        ScrollCaptureSession capture(direction);
+        const bool vertical = direction == ScrollDirection::Vertical;
+        for (const int offset : {8, 16, 8, 0, 8, 16, 24}) {
+            const auto update = capture.Push(Page(direction, offset, 4, 3));
+            Check(SUCCEEDED(update.status) && (update.kind == StitchKind::Appended || update.kind == StitchKind::Revisited),
+                  "match after reversing the scroll direction");
+            Check((vertical ? update.viewport.top : update.viewport.left) == offset - 8, "viewport tracks the signed scroll position");
+        }
+        const auto store = capture.Finish();
+        const auto bounds = store->Bounds();
+        Check(bounds == (vertical ? RectPx{0, -8, 24, 56} : RectPx{-8, 0, 56, 24}), "grow both ends without duplicating a revisited strip");
+        auto pixels = CpuImage::Allocate(bounds.Width(), bounds.Height());
+        Check(SUCCEEDED(store->ReadRows(bounds, 0, pixels.height, pixels.bytes)) &&
+              pixels.bytes == Page(direction, 0, 4, 3, false, 64).bytes, "stitch both directions with a single header and footer");
+    }
 }
 
 void ScrollRepeatedPattern() {
@@ -75,6 +95,7 @@ void ScrollPartialFailure() {
                                      FILE_ATTRIBUTE_NORMAL, nullptr));
     Check(readOnly && readOnly.get() != INVALID_HANDLE_VALUE, "lock strip cache for writes");
     Check(FAILED(store.Append(Page(ScrollDirection::Vertical, 8), 32, 0)), "expected cache write failure");
+    Check(FAILED(store.Prepend(page, 8, 0)), "expected cache write failure when prepending");
     readOnly.close();
     auto pixels = CpuImage::Allocate(page.width, page.height);
     Check(store.Bounds() == RectPx{0, 0, 24, 40}, "failed append advanced dimensions");
@@ -111,6 +132,7 @@ void LongPngRowExport() {
 
 void AddScrollTests(std::vector<Test>& out) {
     out.insert(out.end(), {{"ScrollVerticalOverlap", ScrollVerticalOverlap}, {"ScrollHorizontalOverlap", ScrollHorizontalOverlap},
+        {"ScrollBidirectional", ScrollBidirectional},
         {"ScrollRepeatedPattern", ScrollRepeatedPattern}, {"ScrollFixedHeader", ScrollFixedHeader},
         {"ScrollPartialFailure", ScrollPartialFailure}, {"LongPngRowExport", LongPngRowExport}});
 }

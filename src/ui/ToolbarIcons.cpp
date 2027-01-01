@@ -74,6 +74,11 @@ ToolbarGlyph ToolbarIcon(EditorAction action) noexcept {
     return {};
 }
 
+ToolbarGlyph ArrowIcon(ArrowEnds ends) noexcept {
+    if (ends == ArrowEnds::Both) return ToolbarGlyph::ArrowBoth;
+    return ends == ArrowEnds::Start ? ToolbarGlyph::ArrowLeft : ToolbarGlyph::ArrowRight;
+}
+
 bool DrawToolbarGlyph(HDC dc, HFONT font, ToolbarGlyph glyph, RECT bounds) {
     const auto character = static_cast<wchar_t>(glyph);
     if (!font || !character) return false;

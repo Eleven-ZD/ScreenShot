@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 
 namespace screenshot {
 namespace {
@@ -33,11 +34,11 @@ struct FrameSignal {
 struct ActiveCapture {
     ActiveCapture(const GraphicsCaptureItem& item, const IDirect3DDevice& device,
                   RectPx pixels, DisplayColor colorInfo, bool cursor = false,
-                  std::function<void()> notify = {})
+                  std::function<void()> notify = {}, int32_t bufferCount = 2)
         : bounds(pixels), color(colorInfo), signal(std::make_shared<FrameSignal>()),
           itemRef(item), pool(Direct3D11CaptureFramePool::CreateFreeThreaded(device,
               color.hdr ? DirectXPixelFormat::R16G16B16A16Float : DirectXPixelFormat::B8G8R8A8UIntNormalized,
-              2, item.Size())),
+              bufferCount, item.Size())),
           session(pool.CreateCaptureSession(item)) {
         if (!signal->event) {
             winrt::throw_last_error();
@@ -260,6 +261,12 @@ void ScreenCapture::Cancel(uint64_t sessionId) noexcept {
 
 
 struct LiveCapture::State : std::enable_shared_from_this<State> {
+    struct CaptureRegion {
+        RectPx bounds;
+        int64_t changedAt{};
+        uint64_t revision{};
+    };
+
     GraphicsWorker* graphics{};
     uint64_t id{};
     uint64_t generation{};
@@ -269,9 +276,17 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
     std::atomic_bool queued{};
     std::atomic_bool stopped{};
     std::unique_ptr<ActiveCapture> active;
+    std::mutex regionMutex;
+    CaptureRegion region;
+    uint64_t publishedRevision{};
+    Direct3D11CaptureFrame latestMonitorFrame{nullptr};
 
     void Finish(HRESULT reason) {
         if (stopped.exchange(true)) return;
+        if (latestMonitorFrame) {
+            try { latestMonitorFrame.Close(); } catch (const winrt::hresult_error&) {}
+            latestMonitorFrame = nullptr;
+        }
         active.reset();
         auto completion = std::exchange(onEnd, {});
         onFrame = {};
@@ -300,7 +315,8 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
                 winrt::guid_of<GraphicsCaptureItem>(), winrt::put_abi(item)));
             active = std::make_unique<ActiveCapture>(item, runtime, request.monitor.bounds,
                 ReadDisplayColor(device.dxgi.get(), request.monitor.handle), request.includeCursor,
-                [weak = weak_from_this()] { if (const auto state = weak.lock()) state->Schedule(); });
+                [weak = weak_from_this()] { if (const auto state = weak.lock()) state->Schedule(); },
+                request.movableRegion ? 3 : 2);
             Schedule();
         } catch (const winrt::hresult_error& error) { Finish(error.code()); }
           catch (...) { Finish(E_FAIL); }
@@ -317,17 +333,32 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
             return;
         }
         try {
-            auto frame = active->pool.TryGetNextFrame();
-            if (!frame) return;
-            if (auto latest = active->pool.TryGetNextFrame()) {
-                frame.Close();
-                frame = std::move(latest);
+            auto incoming = active->pool.TryGetNextFrame();
+            const bool hasIncoming = static_cast<bool>(incoming);
+            if (hasIncoming) {
+                if (auto latest = active->pool.TryGetNextFrame()) {
+                    incoming.Close();
+                    incoming = std::move(latest);
+                }
+                if (request.movableRegion) {
+                    if (latestMonitorFrame) latestMonitorFrame.Close();
+                    latestMonitorFrame = std::move(incoming);
+                }
             }
+            CaptureRegion target;
+            {
+                const std::scoped_lock lock(regionMutex);
+                target = region;
+            }
+            const bool regionMoved = target.revision != publishedRevision;
+            // A move can change the output even when WGC has no new desktop frame.
+            const auto frame = request.movableRegion ? latestMonitorFrame : incoming;
+            if (!frame || (!hasIncoming && !regionMoved)) return;
             const auto size = frame.ContentSize();
-            const auto crop = Offset(request.region, -request.monitor.bounds.left, -request.monitor.bounds.top);
+            const auto crop = Offset(target.bounds, -request.monitor.bounds.left, -request.monitor.bounds.top);
             if (size.Width != request.monitor.bounds.Width() || size.Height != request.monitor.bounds.Height() ||
                 Intersect(crop, {0, 0, size.Width, size.Height}) != crop) {
-                frame.Close();
+                if (!request.movableRegion) frame.Close();
                 Finish(E_INVALIDARG);
                 return;
             }
@@ -337,7 +368,7 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
             D3D11_TEXTURE2D_DESC desc{};
             source->GetDesc(&desc);
             if (crop.right > static_cast<int>(desc.Width) || crop.bottom > static_cast<int>(desc.Height)) {
-                frame.Close();
+                if (!request.movableRegion) frame.Close();
                 Finish(E_INVALIDARG);
                 return;
             }
@@ -352,10 +383,11 @@ struct LiveCapture::State : std::enable_shared_from_this<State> {
             const D3D11_BOX box{static_cast<UINT>(crop.left), static_cast<UINT>(crop.top), 0,
                                static_cast<UINT>(crop.right), static_cast<UINT>(crop.bottom), 1};
             device.immediate->CopySubresourceRegion(copy.get(), 0, 0, 0, 0, source.get(), 0, &box);
-            const auto timestamp = frame.SystemRelativeTime().count();
-            frame.Close();
+            const auto stamp = frame.SystemRelativeTime().count();
+            publishedRevision = target.revision;
+            if (!request.movableRegion) frame.Close();
             onFrame(device, {id, generation, {{0, 0, crop.Width(), crop.Height()}, std::move(copy), desc.Format,
-                                     active->color.sdrWhiteNits, timestamp, active->color.monitor}});
+                                     active->color.sdrWhiteNits, std::max(stamp, target.changedAt), active->color.monitor}, regionMoved});
         } catch (const winrt::hresult_error& error) { Finish(error.code()); }
           catch (...) { Finish(E_FAIL); }
     }
@@ -371,10 +403,23 @@ void LiveCapture::Start(uint64_t id, LiveCaptureRequest request, LiveFrameCallba
     state->graphics = &graphics_;
     state->id = id;
     state->request = request;
+    state->region.bounds = request.region;
     state->onFrame = std::move(onFrame);
     state->onEnd = std::move(onEnd);
     state_ = state;
     if (!graphics_.Post([state](GraphicsDevice& device) { state->Open(device); })) state->Finish(E_ABORT);
+}
+
+void LiveCapture::MoveRegion(uint64_t id, RectPx region, int64_t timestamp) {
+    const auto state = state_;
+    if (!state || state->id != id || !state->request.movableRegion ||
+        region.Width() != state->request.region.Width() || region.Height() != state->request.region.Height() ||
+        Intersect(region, state->request.monitor.bounds) != region) return;
+    {
+        const std::scoped_lock lock(state->regionMutex);
+        state->region = {region, timestamp, state->region.revision + 1};
+    }
+    state->Schedule();
 }
 
 void LiveCapture::Stop(uint64_t id) noexcept {

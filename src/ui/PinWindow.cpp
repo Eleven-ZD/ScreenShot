@@ -94,10 +94,11 @@ HRESULT PinWindow::Show(PinAsset asset, PointPx anchor) {
     const int x = std::clamp(anchor.x, work.left, std::max(work.left, work.right - width));
     const int y = std::clamp(anchor.y, work.top, std::max(work.top, work.bottom - height));
     WNDCLASSW windowClass{};
+    windowClass.style = CS_DBLCLKS;
     windowClass.lpfnWndProc = WindowProc;
     windowClass.hInstance = instance_;
     windowClass.lpszClassName = PinClass;
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&windowClass);
     state_ = std::make_shared<RenderState>();
     window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -345,7 +346,7 @@ void PinWindow::ScheduleDraw() {
 
 void PinWindow::Menu(PointPx anchor) {
     const HWND owner = window_;
-    ContextMenuItem opacity{0, L"不透明度"};
+    ContextMenuItem opacity{0, L"不透明度", L"Ctrl+滚轮"};
     const auto current = static_cast<UINT>(std::lround(opacity_ * 100));
     for (UINT percent : {100, 80, 60, 40, 20}) {
         opacity.children.emplace_back(OpacityCommand + percent, std::to_wstring(percent) + L"%", L"", true,
@@ -365,7 +366,7 @@ void PinWindow::Menu(PointPx anchor) {
         std::move(opacity),
         {PassthroughCommand, L"启用鼠标穿透（可从托盘恢复）"},
         {},
-        {CloseCommand, L"关闭贴图"}
+        {CloseCommand, L"关闭贴图", L"左键双击"}
     };
     SetForegroundWindow(owner);
     const auto command = ShowContextMenu(owner, anchor, items);
@@ -415,12 +416,40 @@ LRESULT CALLBACK PinWindow::WindowProc(HWND window, UINT message, WPARAM wParam,
 LRESULT PinWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_LBUTTONDOWN:
-        ReleaseCapture();
-        SendMessageW(window_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        dragStart_ = PointPx{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        SetCapture(window_);
         return 0;
-    case WM_MOUSEWHEEL:
-        SetZoom(zoom_ * std::pow(1.12f, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA));
+    case WM_MOUSEMOVE:
+        if (dragStart_ && GetCapture() == window_ && (wParam & MK_LBUTTON)) {
+            POINT cursor{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const auto dpi = GetDpiForWindow(window_);
+            if (std::abs(cursor.x - dragStart_->x) >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
+                std::abs(cursor.y - dragStart_->y) >= GetSystemMetricsForDpi(SM_CYDRAG, dpi)) {
+                ClientToScreen(window_, &cursor);
+                ReleaseCapture();
+                SendMessageW(window_, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(cursor.x, cursor.y));
+            }
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_CANCELMODE:
+        if (GetCapture() == window_) ReleaseCapture();
+        dragStart_.reset();
+        if (message == WM_LBUTTONUP) return 0;
+        break;
+    case WM_CAPTURECHANGED:
+        dragStart_.reset();
+        break;
+    case WM_LBUTTONDBLCLK:
+        action_(*this, PinAction::Close);
         return 0;
+    case WM_MOUSEWHEEL: {
+        const auto turns = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
+        if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) SetOpacity(opacity_ + 0.05f * turns);
+        else SetZoom(zoom_ * std::pow(1.12f, turns));
+        return 0;
+    }
     case WM_KEYDOWN:
         if (wParam == VK_F2) {
             action_(*this, PinAction::Edit);

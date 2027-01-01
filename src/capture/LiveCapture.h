@@ -9,12 +9,14 @@ struct LiveCaptureRequest {
     MonitorInfo monitor;
     RectPx region;
     bool includeCursor{};
+    bool movableRegion{};
 };
 
 struct LiveFrame {
     uint64_t session{};
     uint64_t generation{};
     CapturedTile pixels;
+    bool regionMoved{};
 };
 
 using LiveFrameCallback = std::function<void(GraphicsDevice&, LiveFrame)>;
@@ -26,6 +28,7 @@ public:
     explicit LiveCapture(GraphicsWorker& graphics) : graphics_(graphics) {}
     ~LiveCapture();
     void Start(uint64_t id, LiveCaptureRequest request, LiveFrameCallback onFrame, LiveCaptureEnd onEnd);
+    void MoveRegion(uint64_t id, RectPx region, int64_t timestamp);
     void Stop(uint64_t id) noexcept;
 
 private:

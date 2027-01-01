@@ -71,6 +71,8 @@ private:
     void LayoutParameters(RectPx band);
     void DrawParameter(const DRAWITEMSTRUCT& item);
     void OpenParameterMenu(UINT control);
+    void OpenParameterDropdown(UINT control);
+    void DrawParameterChoice(const DRAWITEMSTRUCT& item);
     void OpenCaptureOption(UINT control);
     void DrawCaptureOption(const DRAWITEMSTRUCT& item);
     void OpenAdjustment(UINT control, RectPx panel, RectPx anchor, bool above);
@@ -82,7 +84,7 @@ private:
     AdjustmentRange AdjustmentValues() const;
     void ApplyAdjustment(bool preview);
     void UpdateMosaic(PointPx point, bool preview);
-    void MoveToolbar(RectPx target);
+    void MoveToolbar(RectPx target, bool notify = true);
     RectPx ApplyToolbarOffset(RectPx automatic, RectPx work) const noexcept;
     void OpenMenu(std::optional<PointPx> anchor = std::nullopt);
     bool ActionEnabled(EditorAction action) const noexcept;
@@ -117,16 +119,19 @@ private:
     PointPx toolbarOffset_;
     RectPx mosaicSlider_;
     RectPx optionsBounds_;
+    RectPx toolbarBeforeDropdown_;
     std::wstring optionsLabel_;
     CaptureAppearance appearance_;
     unsigned aspect_{};
     UINT adjustment_{};
+    UINT dropdownChoice_{};
     bool adjustmentPreview_{};
     bool rememberAppearance_{};
     unsigned mosaicStart_{};
     bool draggingToolbar_{};
     bool draggingMosaic_{};
     EditorAction active_{EditorAction::Select};
+    EditorAction shape_{EditorAction::Rectangle};
     EditorAction parameterTool_{EditorAction::Select};
     int parameterWidthDip_{};
     bool parametersDirty_{};
